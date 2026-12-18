@@ -1074,9 +1074,11 @@ export default function App() {
         const p = settings.saved_workouts;
         setSavedWorkoutsRaw(prev => { const keep = p.length >= prev.length ? p : prev; _swRef.current = keep; return keep; });
       }
-      if (settings.assigned_workouts && typeof settings.assigned_workouts === "object" && Object.keys(settings.assigned_workouts).length > 0) {
+      // Supabase is the source of truth for sent workouts — even when it's empty (e.g. after a reset)
+      if (settings.assigned_workouts && typeof settings.assigned_workouts === "object" && !Array.isArray(settings.assigned_workouts)) {
         _awRef.current = settings.assigned_workouts;
         setAssignedWorkoutsState(settings.assigned_workouts);
+        try { localStorage.setItem("ml_assigned_workouts", JSON.stringify(settings.assigned_workouts)); } catch {}
       }
       if (Array.isArray(settings.blu_faq)) {
         hydrateBluFAQ(settings.blu_faq);
