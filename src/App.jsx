@@ -3780,10 +3780,19 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
     ...prev, [clientKey]: typeof fn === "function" ? fn(prev[clientKey] || []) : fn
   }));
 
+  // Reload when Blu logs or queues something for the client on screen
+  const [reloadTick, setReloadTick] = useState(0);
+  const clientKeyRef = useRef(null);
+  clientKeyRef.current = activeClientId;
+  useEffect(() => onProgressChanged((id) => {
+    if (id === clientKeyRef.current) setReloadTick(t => t + 1);
+    else setHistoryData(prev => { const n = { ...prev }; Object.keys(n).forEach(k => { if (k.startsWith(id + ":")) delete n[k]; }); return n; });
+  }), []);
+
   useEffect(() => {
     if (!clientKey) return;
     // Load progress data
-    if (!progressData[clientKey]) {
+    {
       sbFetch(`progress?select=*&clientId=eq.${clientKey}`).then(rows => {
         if (!rows || !Array.isArray(rows)) return;
         const built = {};
@@ -3821,6 +3830,8 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
         if (!latest[row.exercise]) latest[row.exercise] = row; // first = most recent
       });
       setLatestHistory(prev => ({ ...prev, [clientKey]: latest }));
+      // Drop any expanded history for this client so it's re-read fresh
+      setHistoryData(prev => { const n = { ...prev }; Object.keys(n).forEach(k => { if (k.startsWith(clientKey + ":")) delete n[k]; }); return n; });
     });
     // Load today's checked exercises from history
     sbFetch(`progress_history?select=exercise&clientId=eq.${clientKey}&date=eq.${todayISO()}`).then(rows => {
@@ -3834,7 +3845,7 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
         setCheckedExercises(prev => ({ ...prev, ...newChecked }));
       }
     });
-  }, [clientKey]);
+  }, [clientKey, reloadTick]);
 
   const saveQueue = async (clientId, queue, done) => {
     await sbFetch(`progress?on_conflict=clientId,exercise`, "POST", [
@@ -5091,6 +5102,57 @@ function TrainerAnalytics({ clients, sessions }) {
   );
 }
 
+// ─── Progress helpers used by Blu ─────────────────────────────────────────────
+// Lets the Progress page refresh when Blu logs or queues something
+const progressListeners = new Set();
+const onProgressChanged = (fn) => { progressListeners.add(fn); return () => progressListeners.delete(fn); };
+const emitProgressChanged = (clientId) => progressListeners.forEach(fn => { try { fn(clientId); } catch {} });
+
+// A client's "Session Queue" and "Done Today" lists (stored as two special rows in the progress table)
+async function readQueue(clientId) {
+  const rows = await sbFetch(`progress?select=exercise,notes&clientId=eq.${encodeURIComponent(clientId)}&exercise=in.(__queue__,__done__)`);
+  if (rows === null) return null;
+  const out = { queue: [], done: [] };
+  rows.forEach(r => {
+    try {
+      const v = JSON.parse(r.notes || "[]");
+      if (r.exercise === "__queue__") out.queue = Array.isArray(v) ? v : [];
+      if (r.exercise === "__done__") out.done = Array.isArray(v) ? v : [];
+    } catch {}
+  });
+  return out;
+}
+const writeQueue = (clientId, queue, done) => sbFetch(`progress?on_conflict=clientId,exercise`, "POST", [
+  { clientId, exercise: "__queue__", sets: "", reps: "", weight: "", notes: JSON.stringify(queue) },
+  { clientId, exercise: "__done__", sets: "", reps: "", weight: "", notes: JSON.stringify(done) },
+], { Prefer: "resolution=merge-duplicates,return=minimal" });
+
+// Saves today's entry for one exercise in a client's history (one entry per exercise per day).
+// Numbers that weren't given are left as they were.
+async function logExerciseToday(clientId, exercise, vals) {
+  const today = todayISO();
+  const given = {};
+  ["sets", "reps", "weight"].forEach(k => { if (vals[k] !== undefined && vals[k] !== null && String(vals[k]).trim() !== "") given[k] = String(vals[k]).trim(); });
+  const existing = await sbFetch(`progress_history?select=id&clientId=eq.${encodeURIComponent(clientId)}&exercise=eq.${encodeURIComponent(exercise)}&date=eq.${today}&limit=1`);
+  if (existing === null) return false;
+  if (existing.length) {
+    if (Object.keys(given).length === 0) return true;
+    return (await sbFetch(`progress_history?id=eq.${existing[0].id}`, "PATCH", given)) !== null;
+  }
+  return (await sbFetch("progress_history", "POST", [{ clientId, exercise, sets: "", reps: "", weight: "", ...given, date: today }], { Prefer: "return=minimal" })) !== null;
+}
+
+// Matches a spoken exercise name to the library ("bench press" → "Flat Bench Press")
+function resolveExercise(library, name) {
+  const q = (name || "").trim().toLowerCase();
+  const all = Object.entries(library || {}).flatMap(([group, exs]) => exs.filter(e => !e.startsWith("—")).map(e => ({ name: e, group })));
+  const exact = all.filter(x => x.name.toLowerCase() === q);
+  if (exact.length) return exact[0];
+  const contains = all.filter(x => x.name.toLowerCase().includes(q));
+  if (contains.length === 1) return contains[0];
+  return { name: (name || "").trim(), group: null, unknown: true };
+}
+
 // ─── AI Agent ─────────────────────────────────────────────────────────────────
 function AIAgent({ clients, sessions, setSessions, library, onReminder, recurringReminders, setRecurringReminders, customInstructions, setCustomInstructions, savedWorkouts, assignedWorkouts, setAssignedWorkouts }) {
   const [messages, setMessages] = useState([
@@ -5106,6 +5168,30 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
 
   const today = new Date(); today.setHours(0,0,0,0);
   const todayStr = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,"0")}-${String(today.getDate()).padStart(2,"0")}`;
+
+  // The session happening now (from 15 min before it starts until it ends), so "Alex" means the Alex in this group
+  const currentSession = () => {
+    const now = new Date();
+    const mins = now.getHours() * 60 + now.getMinutes();
+    return sessions.find(s => {
+      if (s.date !== todayISO() || !s.time || !s.clientIds.length) return false;
+      const [hm, ap] = s.time.split(" ");
+      let [h, m] = hm.split(":").map(Number);
+      if (ap === "PM" && h !== 12) h += 12;
+      if (ap === "AM" && h === 12) h = 0;
+      const start = h * 60 + (m || 0);
+      return mins >= start - 15 && mins < start + 60;
+    }) || null;
+  };
+  const resolveClient = (name) => {
+    const s = currentSession();
+    if (s) {
+      const group = clients.filter(c => s.clientIds.includes(c.id));
+      const r = findClientByName(group, name);
+      if (r.client) return r;
+    }
+    return findClientByName(clients, name);
+  };
 
   const executeAction = async (action, params) => {
     switch(action) {
@@ -5204,26 +5290,60 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
         setSessions(prev => [...prev, newSession]);
         return `✓ Added session on ${date} at ${time}.`;
       }
-      case "update_progress": {
-        const { clientName, exercise, sets, reps, weight } = params;
-        const { client, matches } = findClientByName(clients, clientName);
-        if (!client) return matches.length > 1
-          ? `⚠️ "${clientName}" matches ${matches.map(c=>c.name).join(", ")} — which one?`
-          : `⚠️ Could not find client "${clientName}".`;
-        const updatedAt = todayISO();
-        const row = {
-          clientId: client.id,
-          exercise,
-          sets: sets || "",
-          reps: reps || "",
-          weight: weight || "",
-          notes: "",
-          updatedAt
-        };
-        await sbFetch(`progress?on_conflict=clientId,exercise`, "POST", [row], {
-          Prefer: "resolution=merge-duplicates,return=minimal"
-        });
-        return `✓ Updated ${client.name} — ${exercise}: ${sets ? sets+" sets" : ""} ${reps ? reps+" reps" : ""} ${weight ? weight+"lbs" : ""}`.trim();
+      case "update_progress": // older name — same as logging one exercise
+        return executeAction("log_exercises", { entries: [params || {}] });
+
+      case "log_exercises":   // "Alex did bench press 3x10 at 100" → saved to his history
+      case "queue_exercises": { // "Alex is doing bench press" → added to his session queue
+        const isLog = action === "log_exercises";
+        const entries = Array.isArray(params?.entries) ? params.entries : [];
+        if (entries.length === 0) return "⚠️ I didn't catch which exercises to " + (isLog ? "log." : "add.");
+        // Resolve every name first; if anything is unclear, ask instead of guessing
+        const problems = [];
+        const byClient = new Map();
+        for (const e of entries) {
+          const { client, matches } = resolveClient(e.clientName);
+          if (!client) {
+            problems.push(matches.length > 1
+              ? `"${e.clientName}" could be ${matches.map(c => c.name).join(" or ")}`
+              : `I can't find a client called "${e.clientName}"`);
+            continue;
+          }
+          const ex = resolveExercise(library, e.exercise);
+          if (!ex.name) { problems.push(`no exercise given for ${client.name}`); continue; }
+          if (!byClient.has(client.id)) byClient.set(client.id, { client, items: [] });
+          byClient.get(client.id).items.push({ ...e, exercise: ex.name, group: ex.group || e.muscleGroup || null, unknown: ex.unknown });
+        }
+        if (problems.length) return "⚠️ Nothing saved yet — " + problems.join("; ") + ". Which one did you mean?";
+
+        const lines = [];
+        for (const { client, items } of byClient.values()) {
+          const q = await readQueue(client.id);
+          if (q === null) return "⚠️ Couldn't reach the database — nothing more was saved. Check your connection.";
+          let { queue, done } = q;
+          const saved = [];
+          for (const it of items) {
+            // Exercises not in the library are added to this client's own list so they show on the Progress page
+            if (it.unknown && it.group && (library || {})[it.group]) {
+              await sbFetch("progress_exercises", "POST", [{ clientId: client.id, exercise: it.exercise, muscleGroup: it.group }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+            }
+            if (isLog) {
+              const ok = await logExerciseToday(client.id, it.exercise, it);
+              if (!ok) return `⚠️ Couldn't save ${it.exercise} for ${client.name} — check your connection.` + (lines.length ? "\nAlready saved:\n" + lines.join("\n") : "");
+              queue = queue.filter(x => x !== it.exercise);
+              if (!done.includes(it.exercise)) done = [...done, it.exercise];
+              const nums = [it.sets && `${it.sets} sets`, it.reps && `${it.reps} reps`, it.weight && `${it.weight} lbs`].filter(Boolean).join(", ");
+              saved.push(it.exercise + (nums ? ` (${nums})` : "") + (it.unknown ? " — new exercise" : ""));
+            } else {
+              if (!queue.includes(it.exercise) && !done.includes(it.exercise)) queue = [...queue, it.exercise];
+              saved.push(it.exercise + (it.unknown ? " — new exercise" : ""));
+            }
+          }
+          if ((await writeQueue(client.id, queue, done)) === null) return `⚠️ Couldn't update ${client.name}'s session list — check your connection.`;
+          emitProgressChanged(client.id);
+          lines.push(`• ${client.name}: ${saved.join(", ")}`);
+        }
+        return (isLog ? "✓ Logged in history:\n" : "✓ Added to session queue:\n") + lines.join("\n");
       }
       case "generate_workout": {
         const { title, focus, exercises } = params;
@@ -5276,9 +5396,11 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
     }
   };
 
-  const sendMessage = async () => {
-    if (!input.trim() || loading) return;
-    const userMsg = input.trim();
+  const sendMessage = async (spokenText = null) => {
+    const typed = typeof spokenText === "string" ? spokenText : input;
+    if (!typed.trim() || loading) return;
+    const userMsg = typed.trim();
+    const fromVoice = typeof spokenText === "string";
     setInput("");
     setMessages(prev => [...prev, { role: "user", text: userMsg }]);
     setLoading(true);
@@ -5342,7 +5464,8 @@ Available actions:
 When the trainer says "remind me every day at 9am to...", "set a weekly reminder on Monday to...", or "remind me every weekday at 6pm to...", use set_recurring_reminder.
 When they say "what reminders do I have" or "show my reminders", use list_reminders.
 When they say "delete reminder 2" or "remove the first reminder", use delete_reminder.
-- update_progress — updates sets/reps/weight for a client exercise
+- log_exercises — records exercises a client DID today in their history (see format below)
+- queue_exercises — adds exercises a client IS DOING / will do to their session queue (see format below)
 - daily_recap — gives a formatted recap of a day's schedule. Format: <action>{"type":"daily_recap","params":{"date":"2026-03-10"}}</action>. When the trainer asks for a recap of today, tomorrow, or any specific day, use this action. Resolve relative dates like "today", "tomorrow", "Monday" to YYYY-MM-DD format using today's date (${todayStr}).
 
 - generate_workout — generates a structured workout plan
@@ -5355,16 +5478,22 @@ For generate_workout, use this format:
 
 When asked to generate a workout, ONLY use exercises that exist in the exercise library above. Pick appropriate exercises for the requested muscle groups or goal. Include sets, reps, and any coaching notes.
 
-For update_progress, use this format:
-<action>{"type":"update_progress","params":{"clientName":"Asma","exercise":"Bench Press","sets":"3","reps":"10","weight":"100","muscleGroup":"Chest"}}</action>
+LOGGING AND QUEUEING EXERCISES
+Current session right now: ${(() => { const s = currentSession(); if (!s) return "none"; return s.time + " — " + s.clientIds.map(id => { const c = clients.find(x => x.id === id); return c ? c.name : null; }).filter(Boolean).join(", "); })()}
+When the trainer names a client by first name, assume they mean the person in the current session.
 
-When the trainer says something like "Asma bench press flat 10 reps 100 lbs", extract:
-- clientName: the client's name
-- exercise: the exercise name (map casual names to proper ones e.g. "bench press flat" → "Bench Press")
-- sets: number of sets (if mentioned)
-- reps: number of reps
-- weight: weight in lbs
-- muscleGroup: the muscle group (Chest, Back, Shoulders, Biceps, Triceps, Legs, Core, Cardio)
+- Past tense or results ("Alex did bench press", "Sarah 3x10 at 100 on rows", "log Mike's crunches") → log_exercises
+- Present/future ("Alex is doing bench press then reverse crunches", "next Sarah does rows", "queue lunges for Mike") → queue_exercises
+- One action can hold many entries — several exercises and several clients. Use one entry per client per exercise.
+- Map casual names to the exact library name ("bench" → "Flat Bench Press", "reverse crunches" → "Reverse Crunch/Leg Raises"). If nothing in the library fits, use the trainer's words and set muscleGroup.
+- sets / reps / weight only if said. Weight is in lbs.
+- If you're not sure who or which exercise was meant, ask instead of guessing.
+
+Formats:
+<action>{"type":"queue_exercises","params":{"entries":[{"clientName":"Alex","exercise":"Flat Bench Press"},{"clientName":"Alex","exercise":"Reverse Crunch/Leg Raises"}]}}</action>
+<action>{"type":"log_exercises","params":{"entries":[{"clientName":"Alex","exercise":"Flat Bench Press","sets":"3","reps":"10","weight":"100"},{"clientName":"Sarah","exercise":"Reverse Crunch/Leg Raises","reps":"15"}]}}</action>
+
+You may include several <action> blocks in one reply when the trainer asks for different things at once.
 
 For add_session, use this format:
 <action>{"type":"add_session","params":{"date":"2026-03-10","time":"7:00 AM"}}</action>
@@ -5388,7 +5517,7 @@ Use these exact dates when the trainer refers to a day by name this week. For "n
 
 Always confirm what you did after executing an action.
 For anything else, just respond conversationally and helpfully.
-Keep responses concise.` + (customInstructions ? "\n\nAdditional instructions from the trainer:\n" + customInstructions : "");
+Keep responses concise — they may be read aloud.` + (customInstructions ? "\n\nAdditional instructions from the trainer:\n" + customInstructions : "");
 
       // The API requires the conversation to start with a user message, so skip Blu's greeting
       const history = messages.slice(1).filter(m => m.text).map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.text }));
@@ -5399,28 +5528,24 @@ Keep responses concise.` + (customInstructions ? "\n\nAdditional instructions fr
       });
       const rawText = data.content?.[0]?.text || "Sorry, I couldn't process that.";
 
-      // Check for action tags
-      const actionMatch = rawText.match(/<action>(.*?)<\/action>/s);
-      let displayText = rawText.replace(/<action>.*?<\/action>/s, "").trim();
-      let actionResult = null;
-
-      if (actionMatch) {
+      // Run every action Blu asked for, in order
+      const actionBlocks = [...rawText.matchAll(/<action>(.*?)<\/action>/gs)].map(m => m[1]);
+      const displayText = rawText.replace(/<action>.*?<\/action>/gs, "").trim();
+      const results = [];
+      let workout = null;
+      for (const block of actionBlocks) {
         try {
-          const actionData = JSON.parse(actionMatch[1]);
-          actionResult = await executeAction(actionData.type, actionData.params);
+          const actionData = JSON.parse(block);
+          const r = await executeAction(actionData.type, actionData.params);
+          if (r && typeof r === "object" && r.__type === "workout") workout = r;
+          else if (r) results.push(r);
         } catch(e) {
-          actionResult = "⚠️ Action failed: " + e.message;
+          results.push("⚠️ Action failed: " + e.message);
         }
       }
-
-      const isWorkout = actionResult && typeof actionResult === "object" && actionResult.__type === "workout";
-      setMessages(prev => [...prev, {
-        role: "assistant",
-        text: isWorkout ? (displayText || "Here's your workout!") : (actionResult ? `${displayText}
-
-${actionResult}` : displayText),
-        workout: isWorkout ? actionResult : null
-      }]);
+      const finalText = [displayText || (workout ? "Here's your workout!" : ""), ...results].filter(Boolean).join("\n\n");
+      setMessages(prev => [...prev, { role: "assistant", text: finalText, workout }]);
+      if (fromVoice) speak(results.length ? results.join(". ") : displayText);
     } catch(e) {
       console.error("Agent error:", e);
       setMessages(prev => [...prev, { role: "assistant", text: "⚠️ Error: " + e.message }]);
@@ -5430,6 +5555,51 @@ ${actionResult}` : displayText),
 
   const [open, setOpen] = useState(false);
   const [showInstructions, setShowInstructions] = useState(false);
+
+  // ── Voice: talk to Blu (browser speech recognition) and hear the answer ──
+  const SpeechRec = typeof window !== "undefined" ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
+  const [listening, setListening] = useState(false);
+  const [voiceReplies, setVoiceReplies] = useState(() => { try { return localStorage.getItem("ml_blu_voice") !== "off"; } catch { return true; } });
+  const recRef = useRef(null);
+  const speak = (text) => {
+    if (!voiceReplies || !text || typeof window === "undefined" || !window.speechSynthesis) return;
+    const clean = text.replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\uFE0F]/gu, "").replace(/[•✓]/g, "").replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(clean.slice(0, 600));
+    u.lang = navigator.language || "en-CA";
+    window.speechSynthesis.speak(u);
+  };
+  const toggleListening = () => {
+    if (!SpeechRec) { alert("Voice isn't supported in this browser. Use Chrome, Edge or Safari."); return; }
+    if (listening) { recRef.current?.stop(); return; }
+    try { window.speechSynthesis?.cancel(); } catch {}
+    const rec = new SpeechRec();
+    rec.lang = navigator.language || "en-CA";
+    rec.interimResults = true;
+    rec.continuous = false;
+    let heard = "";
+    rec.onresult = (e) => {
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const t = e.results[i][0].transcript;
+        if (e.results[i].isFinal) heard += t; else interim += t;
+      }
+      setInput((heard + interim).trim());
+    };
+    rec.onerror = (e) => {
+      setListening(false);
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") alert("Microphone access is blocked. Allow the microphone for this site in your browser settings, then try again.");
+    };
+    rec.onend = () => {
+      setListening(false);
+      if (heard.trim()) sendMessage(heard.trim()); // send as soon as you stop talking
+    };
+    recRef.current = rec;
+    rec.start();
+    setListening(true);
+  };
+  useEffect(() => () => { try { recRef.current?.abort(); } catch {} }, []);
 
   return (
     <>
@@ -5492,9 +5662,9 @@ ${actionResult}` : displayText),
           {/* Suggestion chips */}
           <div style={{padding:"10px 12px",borderBottom:"1px solid var(--border)",display:"flex",gap:6,flexWrap:"wrap"}}>
             {[
-              "Generate a full body workout",
+              "Who's in my current session?",
               "Give me today's recap",
-              "Show me gym stats",
+              "Generate a full body workout",
             ].map(s => (
               <div key={s} onClick={()=>setInput(s)} style={{
                 padding:"4px 10px",borderRadius:20,fontSize:11,cursor:"pointer",
@@ -5566,11 +5736,21 @@ ${actionResult}` : displayText),
               value={input}
               onChange={e=>setInput(e.target.value)}
               onKeyDown={e=>e.key==="Enter"&&!e.shiftKey&&sendMessage()}
-              placeholder="Ask me anything..."
+              placeholder={listening ? "Listening… speak now" : "Ask me anything..."}
               disabled={loading}
-              style={{flex:1,padding:"10px 12px",fontSize:13,background:"var(--charcoal)",border:"1px solid var(--border)",borderRadius:4,color:"var(--text)",outline:"none"}}
+              style={{flex:1,minWidth:0,padding:"10px 12px",fontSize:13,background:"var(--charcoal)",border:`1px solid ${listening?"var(--red)":"var(--border)"}`,borderRadius:4,color:"var(--text)",outline:"none"}}
             />
-            <button className="btn-primary" style={{width:"auto",padding:"10px 16px",fontSize:13,opacity:loading?0.5:1}} onClick={sendMessage} disabled={loading}>Send</button>
+            <button onClick={toggleListening} disabled={loading} title={listening ? "Stop listening" : "Talk to Blu"} aria-label="Talk to Blu"
+              style={{width:42,flexShrink:0,borderRadius:4,cursor:"pointer",fontSize:18,border:`1px solid ${listening?"var(--red)":"var(--border)"}`,
+                background:listening?"var(--red)":"var(--charcoal)",color:"#fff",animation:listening?"pulse 1.2s infinite":"none",opacity:loading?0.5:1}}>🎤</button>
+            <button className="btn-primary" style={{width:"auto",padding:"10px 16px",fontSize:13,opacity:loading?0.5:1}} onClick={()=>sendMessage()} disabled={loading}>Send</button>
+          </div>
+          <div style={{padding:"0 12px 10px",display:"flex",justifyContent:"flex-end"}}>
+            <label style={{fontSize:11,color:"var(--muted)",display:"flex",alignItems:"center",gap:6,cursor:"pointer",userSelect:"none"}}>
+              <input type="checkbox" checked={voiceReplies} style={{minHeight:0,width:14,height:14}}
+                onChange={e=>{ setVoiceReplies(e.target.checked); try { localStorage.setItem("ml_blu_voice", e.target.checked ? "on" : "off"); } catch {} if (!e.target.checked) window.speechSynthesis?.cancel(); }} />
+              🔊 Read replies aloud when I talk
+            </label>
           </div>
         </div>
       )}
