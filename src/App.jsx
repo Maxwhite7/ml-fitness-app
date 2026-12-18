@@ -786,7 +786,14 @@ const getSavedLogin = () => {
 
 const TABLE_MAP = { gym_clients:"clients", gym_sessions:"sessions", gym_availability:"availability" };
 
-const sbFetch = async (path, method="GET", body=null, extraHeaders={}) => {
+// ─── Save status ──────────────────────────────────────────────────────────────
+// Lets the app warn when a change didn't reach the database, or when the login expired.
+const saveListeners = new Set();
+const onSaveEvent = (fn) => { saveListeners.add(fn); return () => saveListeners.delete(fn); };
+const emitSaveEvent = (type, detail) => saveListeners.forEach(fn => { try { fn(type, detail); } catch {} });
+const isJwtError = (status, text) => status === 401 && /JW[ST]|PGRST30/i.test(text || "");
+
+const sbFetch = async (path, method="GET", body=null, extraHeaders={}, fetchOpts={}) => {
   try {
     const opts = {
       method,
@@ -795,24 +802,29 @@ const sbFetch = async (path, method="GET", body=null, extraHeaders={}) => {
         Authorization: "Bearer " + (auth.token || SUPABASE_ANON_KEY),
         "Content-Type": "application/json",
         ...extraHeaders
-      }
+      },
+      ...fetchOpts
     };
     if (body !== null) opts.body = JSON.stringify(body);
     const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, opts);
     const text = await res.text();
     if (!res.ok) {
       console.error(`Supabase HTTP ${res.status} [${method} ${path}]:`, text);
+      if (isJwtError(res.status, text) && auth.token) emitSaveEvent("expired");
+      else if (method !== "GET") emitSaveEvent("fail", `${method} ${path}`);
       return null;
     }
     if (!text) return [];
     const data = JSON.parse(text);
     if (data && data.code) {
       console.error(`Supabase error [${method} ${path}]:`, data.code, data.message, data.hint || "");
+      if (method !== "GET") emitSaveEvent("fail", `${method} ${path}`);
       return null;
     }
     return data;
   } catch(e) {
     console.error("sbFetch error:", e);
+    if (method !== "GET") emitSaveEvent("fail", `${method} ${path}`);
     return null;
   }
 };
@@ -873,18 +885,149 @@ function findClientByName(clients, name) {
   return { client: null, matches };
 }
 
-// Shared app settings stored in the Supabase app_settings table (one row per key, JSON value)
-const saveSetting = (key, value) =>
-  sbFetch("app_settings", "POST", [{ key, value: JSON.stringify(value) }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+// ─── Shared app settings (app_settings table: one row per key, JSON value) ────
+// Every save first reads what's on the server. If another device changed it since this
+// device last loaded it, both sets of changes are merged instead of one overwriting the other.
 
+const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const isPlainObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const parseSettingValue = (raw) => { try { return JSON.parse(raw); } catch { return raw; } };
+
+// How list items are matched between versions (workouts by id, waitlist by client, FAQ by question…)
+const itemKey = (x) => {
+  if (isPlainObj(x)) {
+    if (x.id !== undefined) return "id:" + x.id + (x.sentAt ? "|" + x.sentAt : "");
+    if (x.clientId !== undefined) return "client:" + x.clientId;
+    if (x.question !== undefined) return "q:" + x.question;
+  }
+  return "v:" + JSON.stringify(x);
+};
+
+// Three-way merge: base = last version this device saw, local = this device's version, server = latest saved
+function merge3(base, local, server) {
+  if (deepEqual(local, base)) return server;          // only the other device changed it
+  if (server === undefined || deepEqual(server, base)) return local; // only this device changed it
+  if (deepEqual(local, server)) return local;
+  if (local === undefined) return server;             // deleted here, edited there → keep the edit
+  if (isPlainObj(local) && isPlainObj(server)) {
+    const b = isPlainObj(base) ? base : {};
+    const out = {};
+    new Set([...Object.keys(server), ...Object.keys(local), ...Object.keys(b)]).forEach(k => {
+      const v = merge3(b[k], local[k], server[k]);
+      if (v !== undefined) out[k] = v;
+    });
+    return out;
+  }
+  if (Array.isArray(local) && Array.isArray(server)) {
+    const b = Array.isArray(base) ? base : [];
+    // A list of lists (week plans): merge each position separately
+    if (local.length === server.length && local.length > 0 && local.every(Array.isArray) && server.every(Array.isArray)) {
+      return local.map((l, i) => merge3(b[i], l, server[i]));
+    }
+    const bMap = new Map(b.map(x => [itemKey(x), x]));
+    const lMap = new Map(local.map(x => [itemKey(x), x]));
+    const out = [];
+    const used = new Set();
+    server.forEach(s => {
+      const k = itemKey(s);
+      used.add(k);
+      if (lMap.has(k)) {
+        const l = lMap.get(k);
+        out.push(bMap.has(k) && deepEqual(l, bMap.get(k)) ? s : l); // take whichever side edited it
+      } else if (bMap.has(k) && deepEqual(s, bMap.get(k))) {
+        // removed on this device and untouched elsewhere → stays removed
+      } else {
+        out.push(s); // added (or edited) on the other device
+      }
+    });
+    // Items added on this device: insert after their neighbour so order is roughly kept
+    let prevKey = null;
+    local.forEach(l => {
+      const k = itemKey(l);
+      if (!used.has(k)) {
+        const wasInBase = bMap.has(k);
+        if (!wasInBase || !deepEqual(l, bMap.get(k))) {
+          const at = prevKey ? out.findIndex(x => itemKey(x) === prevKey) + 1 : 0;
+          out.splice(at, 0, l);
+          used.add(k);
+        }
+      }
+      if (used.has(k)) prevKey = k;
+    });
+    return out;
+  }
+  return local; // plain values (text, numbers): this device's latest edit wins
+}
+
+const settingBase = {};   // last value this device loaded from / saved to the server, per key
+const settingQueues = {}; // saves of the same key run one at a time
+
+// Returns { key: value } for keys that exist, or null if the request failed (never confuse the two)
 const loadSettings = async (keys) => {
   const rows = await sbFetch(`app_settings?key=in.(${keys.join(",")})`);
+  if (rows === null) return null;
   const out = {};
-  (rows || []).forEach(r => { try { out[r.key] = JSON.parse(r.value); } catch { out[r.key] = r.value; } });
+  rows.forEach(r => { out[r.key] = parseSettingValue(r.value); });
+  keys.forEach(k => { settingBase[k] = out[k]; });
   return out;
 };
 
-// A setting kept in sync across devices: cached in localStorage, saved to Supabase on every change.
+// Loads settings, retrying every 15s while the connection is down. Calls onLoaded once it works.
+const loadSettingsWithRetry = (keys, onLoaded) => {
+  let cancelled = false;
+  const attempt = async () => {
+    const s = await loadSettings(keys);
+    if (cancelled) return;
+    if (s) onLoaded(s);
+    else setTimeout(() => { if (!cancelled && auth.token) attempt(); }, 15000);
+  };
+  attempt();
+  return () => { cancelled = true; };
+};
+
+// Saves a setting, merging with any newer version from another device.
+// Resolves to the value actually stored (or null if it failed). onMerged gets the merged value when it differs.
+const saveSetting = (key, value, { onMerged } = {}) => {
+  const run = async () => {
+    const rows = await sbFetch(`app_settings?select=value&key=eq.${encodeURIComponent(key)}`);
+    if (rows === null) { emitSaveEvent("fail", key); return null; }
+    let toSave = value;
+    if (rows.length > 0) {
+      const server = parseSettingValue(rows[0].value);
+      if (!deepEqual(server, settingBase[key]) && !deepEqual(server, value)) toSave = merge3(settingBase[key], value, server);
+    }
+    const ok = await sbFetch("app_settings", "POST", [{ key, value: JSON.stringify(toSave) }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+    if (ok === null) return null;
+    settingBase[key] = toSave;
+    if (onMerged && !deepEqual(toSave, value)) onMerged(toSave);
+    return toSave;
+  };
+  const p = (settingQueues[key] || Promise.resolve()).then(run, run);
+  settingQueues[key] = p.catch(() => {});
+  return p;
+};
+
+// Saves that are waiting for typing to pause. Sent straight away if the page is hidden or closed.
+const pendingSaves = new Map(); // key → () => value
+const flushPendingSaves = (closing) => {
+  pendingSaves.forEach((getValue, key) => {
+    const value = getValue();
+    if (closing) {
+      // The page is going away: send directly (keepalive lets it finish after the tab closes)
+      sbFetch("app_settings", "POST", [{ key, value: JSON.stringify(value) }], { Prefer: "resolution=merge-duplicates,return=minimal" }, { keepalive: true });
+    } else {
+      saveSetting(key, value);
+    }
+  });
+  pendingSaves.clear();
+};
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => flushPendingSaves(true));
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushPendingSaves(false); });
+}
+
+// A setting kept in sync across devices: cached in localStorage, saved to Supabase (merged) on every change.
+// Changes are refused until the server copy has loaded, so a failed load can never overwrite real data.
 function useSyncedSetting(key, localKey, fallback) {
   const [val, setVal] = useState(() => {
     try {
@@ -894,18 +1037,27 @@ function useSyncedSetting(key, localKey, fallback) {
     } catch { return fallback; }
   });
   const ref = useRef(val);
+  const readyRef = useRef(false);
   const timer = useRef(null);
   const cache = (v) => { try { localStorage.setItem(localKey, JSON.stringify(v)); } catch {} };
+  const apply = useCallback((v) => { ref.current = v; setVal(v); cache(v); }, []);
   const set = useCallback((next) => {
+    if (!readyRef.current) { emitSaveEvent("notready", key); return; }
     const v = typeof next === "function" ? next(ref.current) : next;
-    ref.current = v; setVal(v); cache(v);
+    apply(v);
     // Short delay so typing doesn't send a request per keystroke
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => saveSetting(key, ref.current), 500);
-  }, [key]);
-  // Replace the value with what's on the server (no save back)
-  const hydrate = useCallback((v) => { ref.current = v; setVal(v); cache(v); }, []);
-  return [val, set, hydrate, ref];
+    pendingSaves.set(key, () => ref.current);
+    timer.current = setTimeout(() => {
+      pendingSaves.delete(key);
+      saveSetting(key, ref.current, { onMerged: apply });
+    }, 500);
+  }, [key, apply]);
+  // Use the server's copy (marks the setting as loaded)
+  const hydrate = useCallback((v) => { readyRef.current = true; apply(v); }, [apply]);
+  // Loaded, but nothing saved on the server yet
+  const markReady = useCallback(() => { readyRef.current = true; }, []);
+  return [val, set, hydrate, ref, markReady];
 }
 
 // Is a setting value "empty"? Used when migrating values that so far only lived on one device.
@@ -925,6 +1077,37 @@ const callClaude = async ({ system, messages, max_tokens = 1000 }) => {
   }
   return data;
 };
+
+// Session rows come back with array fields as JSON text
+const parseSessionRow = (r) => ({
+  ...r,
+  clientIds: Array.isArray(r.clientIds) ? r.clientIds : (typeof r.clientIds === "string" && r.clientIds ? (() => { try { return JSON.parse(r.clientIds); } catch { return []; } })() : []),
+  exceptions: Array.isArray(r.exceptions) ? r.exceptions : (typeof r.exceptions === "string" && r.exceptions ? (() => { try { return JSON.parse(r.exceptions); } catch { return []; } })() : []),
+});
+
+// Apply only the fields this device changed (before → mine) on top of the latest saved row
+const mergeRow = (before, mine, server) => {
+  const out = { ...server };
+  Object.keys(mine).forEach(k => { if (!deepEqual(mine[k], before[k])) out[k] = mine[k]; });
+  return out;
+};
+
+// Same for sessions, but client lists are merged person by person (added here / removed here)
+const mergeSessionRow = (before, mine, server) => {
+  if (!server || !before) return mine;
+  const out = mergeRow(before, mine, server);
+  ["clientIds", "exceptions"].forEach(k => {
+    const b = before[k] || [], m = mine[k] || [], s = server[k] || [];
+    const added = m.filter(x => !b.includes(x));
+    const removed = b.filter(x => !m.includes(x));
+    out[k] = [...s.filter(x => !removed.includes(x)), ...added.filter(x => !s.includes(x))];
+  });
+  return out;
+};
+
+// Session saves run one at a time, so quick clicks can't overtake each other
+let sessionSaveChain = Promise.resolve();
+const queueSessionSave = (fn) => { const p = sessionSaveChain.then(fn, fn); sessionSaveChain = p.catch(() => {}); return p; };
 
 // ─── Storage helpers ──────────────────────────────────────────────────────────
 const store = {
@@ -1038,79 +1221,86 @@ export default function App() {
   const [clients, setClients] = useState([]);
   const [sessions, setSessions] = useState([]);
   const [dataReady, setDataReady] = useState(() => !getSavedLogin());
+  const [loadFailed, setLoadFailed] = useState(null);   // login data that couldn't be loaded (retry screen)
+  const [loginNotice, setLoginNotice] = useState("");
+  const [saveError, setSaveError] = useState("");
   const [previewClient, setPreviewClient] = useState(null);
 
-  // Blu FAQ — shared with every client, so it lives in Supabase (cached locally)
-  const [bluFAQ, setBluFAQ, hydrateBluFAQ] = useSyncedSetting("blu_faq", "ml_blu_faq", []);
+  // Latest committed data, used to work out exactly what an edit changed
+  const sessionsRef = useRef(sessions);
+  const clientsRef = useRef(clients);
+  useEffect(() => { sessionsRef.current = sessions; }, [sessions]);
+  useEffect(() => { clientsRef.current = clients; }, [clients]);
 
-  // Saved workouts — keep the longer of the two local copies as a safety net
+  // Blu FAQ — shared with every client, so it lives in Supabase (cached locally)
+  const [bluFAQ, setBluFAQ, hydrateBluFAQ, bluFAQRef, markBluFAQReady] = useSyncedSetting("blu_faq", "ml_blu_faq", []);
+
+  // Saved workouts and sent workouts — Supabase is the source of truth once loaded
   const [savedWorkouts, setSavedWorkoutsRaw] = useState(() => {
-    try {
-      const a = JSON.parse(localStorage.getItem("ml_saved_workouts") || "[]");
-      const b = JSON.parse(localStorage.getItem("ml_saved_workouts_bak") || "[]");
-      return a.length >= b.length ? a : b;
-    } catch { return []; }
+    try { return JSON.parse(localStorage.getItem("ml_saved_workouts") || "[]"); } catch { return []; }
   });
   const _swRef = useRef(savedWorkouts);
+  const swReady = useRef(false);
+  const applySavedWorkouts = (v) => {
+    _swRef.current = v; setSavedWorkoutsRaw(v);
+    try { localStorage.setItem("ml_saved_workouts", JSON.stringify(v)); } catch {}
+  };
   const setSavedWorkouts = (val) => {
+    if (!swReady.current) { emitSaveEvent("notready", "saved_workouts"); return; }
     const next = typeof val === "function" ? val(_swRef.current) : val;
-    _swRef.current = next;
-    setSavedWorkoutsRaw(next);
-    const json = JSON.stringify(next);
-    try { localStorage.setItem("ml_saved_workouts", json); } catch {}
-    try { localStorage.setItem("ml_saved_workouts_bak", json); } catch {}
-    sbFetch("app_settings", "POST", [{ key: "saved_workouts", value: json }], { Prefer: "resolution=merge-duplicates,return=minimal" })
-      .then(r => { if (r === null) console.warn("[Save] saved_workouts failed"); });
+    applySavedWorkouts(next);
+    saveSetting("saved_workouts", next, { onMerged: applySavedWorkouts });
   };
 
   const [assignedWorkouts, setAssignedWorkoutsState] = useState(() => {
     try { return JSON.parse(localStorage.getItem("ml_assigned_workouts") || "{}"); } catch { return {}; }
   });
   const _awRef = useRef(assignedWorkouts);
-  const setAssignedWorkouts = (val) => {
-    const next = typeof val === "function" ? val(_awRef.current) : val;
-    _awRef.current = next;
-    setAssignedWorkoutsState(next);
-    try { localStorage.setItem("ml_assigned_workouts", JSON.stringify(next)); } catch {}
-    sbFetch("app_settings", "POST", [{ key: "assigned_workouts", value: JSON.stringify(next) }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+  const awReady = useRef(false);
+  const applyAssigned = (v) => {
+    _awRef.current = v; setAssignedWorkoutsState(v);
+    try { localStorage.setItem("ml_assigned_workouts", JSON.stringify(v)); } catch {}
   };
+  const setAssignedWorkouts = (val) => {
+    if (!awReady.current) { emitSaveEvent("notready", "assigned_workouts"); return; }
+    const next = typeof val === "function" ? val(_awRef.current) : val;
+    applyAssigned(next);
+    saveSetting("assigned_workouts", next, { onMerged: applyAssigned });
+  };
+
+  // Loads workouts + FAQ; keeps retrying while offline. Nothing can be saved over them until this succeeds.
+  const startSettingsSync = (isTrainer) => loadSettingsWithRetry(["saved_workouts", "assigned_workouts", "blu_faq"], (s) => {
+    if (Array.isArray(s.saved_workouts)) { applySavedWorkouts(s.saved_workouts); swReady.current = true; }
+    else { swReady.current = true; if (isTrainer && _swRef.current.length) setSavedWorkouts(_swRef.current); } // first run: publish this device's copy
+    if (isPlainObj(s.assigned_workouts)) { applyAssigned(s.assigned_workouts); awReady.current = true; }
+    else { awReady.current = true; }
+    if (Array.isArray(s.blu_faq)) hydrateBluFAQ(s.blu_faq);
+    else { markBluFAQReady(); if (isTrainer && !isEmptySetting(bluFAQRef.current)) setBluFAQ(bluFAQRef.current); }
+  });
 
   // Load everything after login — the token is already stored by LoginScreen
   const handleLogin = async (loginData, { restoring = false } = {}) => {
     const { password, ...userData } = loginData || {}; // never keep a password hash in the browser
     setDataReady(false);
+    setLoadFailed(null);
+    setLoginNotice("");
     const isTrainer = userData.role === "trainer";
-    try {
-      // Clients only need their own row; the trainer needs everyone
-      const [c, s] = await Promise.all([
-        isTrainer ? store.get("gym_clients") : sbFetch(`clients?select=*&id=eq.${encodeURIComponent(userData.id)}`),
-        store.get("gym_sessions"),
-      ]);
-      // A saved login that the database no longer accepts → back to the sign-in screen
+    // Clients only need their own row; the trainer needs everyone
+    const [c, s] = await Promise.all([
+      isTrainer ? sbFetch("clients?select=*&order=id") : sbFetch(`clients?select=*&id=eq.${encodeURIComponent(userData.id)}`),
+      sbFetch("sessions?select=*&order=id"),
+    ]);
+    if (!auth.token) { setDataReady(true); return; } // login expired while loading
+    if (c === null || s === null) {
+      // Never open the app with missing data — an empty list could lead to overwriting real records
       if (restoring && c === null && s === null) { auth.clear(); setDataReady(true); return; }
-      setUser(userData);
-      try { localStorage.setItem("ml_user", JSON.stringify(userData)); } catch {}
-      if (c && c.length > 0) setClients(c);
-      if (s && s.length > 0) setSessions(s);
-
-      const settings = await loadSettings(["saved_workouts", "assigned_workouts", "blu_faq"]);
-      if (Array.isArray(settings.saved_workouts) && settings.saved_workouts.length > 0) {
-        const p = settings.saved_workouts;
-        setSavedWorkoutsRaw(prev => { const keep = p.length >= prev.length ? p : prev; _swRef.current = keep; return keep; });
-      }
-      // Supabase is the source of truth for sent workouts — even when it's empty (e.g. after a reset)
-      if (settings.assigned_workouts && typeof settings.assigned_workouts === "object" && !Array.isArray(settings.assigned_workouts)) {
-        _awRef.current = settings.assigned_workouts;
-        setAssignedWorkoutsState(settings.assigned_workouts);
-        try { localStorage.setItem("ml_assigned_workouts", JSON.stringify(settings.assigned_workouts)); } catch {}
-      }
-      if (Array.isArray(settings.blu_faq)) {
-        hydrateBluFAQ(settings.blu_faq);
-      } else if (isTrainer && !isEmptySetting(bluFAQ)) {
-        // First run after this update: FAQ only existed on this device — publish it for clients
-        setBluFAQ(bluFAQ);
-      }
-    } catch(e) { console.error("[Login] data fetch error", e); }
+      setLoadFailed(loginData); setDataReady(true); return;
+    }
+    setUser(userData);
+    try { localStorage.setItem("ml_user", JSON.stringify(userData)); } catch {}
+    setClients(c);
+    setSessions(s.map(parseSessionRow));
+    startSettingsSync(isTrainer);
     setDataReady(true);
   };
 
@@ -1121,33 +1311,93 @@ export default function App() {
     else auth.clear();
   }, []);
 
-  const logout = () => { auth.clear(); setUser(null); setPreviewClient(null); setClients([]); setSessions([]); };
+  const logout = () => { auth.clear(); setUser(null); setPreviewClient(null); setClients([]); setSessions([]); setSaveError(""); };
 
+  // Failed saves → red warning bar. Expired login → back to sign-in with an explanation.
+  useEffect(() => onSaveEvent((type) => {
+    if (type === "fail") setSaveError("A change wasn't saved — check your internet connection. Refresh the page to see what's stored before continuing.");
+    if (type === "notready") setSaveError("Still loading your data from the server, so that change wasn't made. Try again in a moment.");
+    if (type === "expired") {
+      auth.clear(); setUser(null); setPreviewClient(null); setClients([]); setSessions([]); setSaveError("");
+      setLoginNotice("Your login expired, so your last change may not have been saved. Please sign in again and check it.");
+    }
+  }), []);
+
+  // Log out as soon as the login expires, rather than letting saves fail
+  useEffect(() => {
+    if (!user) return;
+    const check = () => { const exp = auth.token && tokenExpiry(auth.token); if (!auth.token || (exp && Date.now()/1000 > exp)) emitSaveEvent("expired"); };
+    const t = setInterval(check, 60000);
+    return () => clearInterval(t);
+  }, [user]);
+
+  // Coming back to the app (another tab, phone unlocked): pick up changes made on other devices
+  useEffect(() => {
+    if (!user) return;
+    const refresh = async () => {
+      if (document.visibilityState !== "visible" || !auth.token) return;
+      const isTrainer = user.role === "trainer";
+      const [c, s] = await Promise.all([
+        isTrainer ? sbFetch("clients?select=*&order=id") : sbFetch(`clients?select=*&id=eq.${encodeURIComponent(user.id)}`),
+        sbFetch("sessions?select=*&order=id"),
+      ]);
+      if (c) setClients(c);
+      if (s) setSessions(s.map(parseSessionRow));
+    };
+    document.addEventListener("visibilitychange", refresh);
+    return () => document.removeEventListener("visibilitychange", refresh);
+  }, [user]);
+
+  // Saves one client. Only the fields changed here are applied on top of the latest saved version,
+  // so edits made on another device in the meantime are kept. New clients are inserted, never written over another.
   const saveClients = async (updated, changedRow=null) => {
     setClients(updated);
-    if (changedRow) {
-      await store.upsertOne("gym_clients", changedRow);
-    } else {
-      await store.set("gym_clients", updated);
+    if (!changedRow) return;
+    const before = clientsRef.current.find(c => c.id === changedRow.id);
+    if (!before) {
+      await sbFetch("clients", "POST", [changedRow], { Prefer: "return=minimal" });
+      return;
     }
+    const rows = await sbFetch(`clients?select=*&id=eq.${encodeURIComponent(changedRow.id)}`);
+    if (rows === null) { emitSaveEvent("fail", "client"); return; }
+    const merged = rows[0] ? mergeRow(before, changedRow, rows[0]) : changedRow;
+    await store.upsertOne("gym_clients", merged);
+    if (!deepEqual(merged, changedRow)) setClients(prev => prev.map(c => c.id === merged.id ? merged : c));
   };
+
+  // Saves one session the same way: added/removed clients are applied to the latest saved version.
   const saveSessions = async (updated, changedRow=null) => {
     setSessions(updated);
-    if (changedRow) {
-      await store.upsertOne("gym_sessions", changedRow);
-    }
-    // No bulk save for sessions — always pass changedRow to avoid overwriting Supabase with stale state
+    if (!changedRow) return; // no bulk saves — deletes are done explicitly
+    const before = sessionsRef.current.find(s => s.id === changedRow.id);
+    await persistSession(before, changedRow);
   };
+  const persistSession = (before, mine) => queueSessionSave(async () => {
+    const rows = await sbFetch(`sessions?select=*&id=eq.${encodeURIComponent(mine.id)}`);
+    if (rows === null) { emitSaveEvent("fail", "session"); return; }
+    const server = rows[0] ? parseSessionRow(rows[0]) : null;
+    const merged = mergeSessionRow(before, mine, server);
+    await store.upsertOne("gym_sessions", merged);
+    if (!deepEqual(merged, mine)) setSessions(prev => prev.map(s => s.id === merged.id ? merged : s));
+  });
 
   // Remove a client: take them out of every session, then delete their record
   const deleteClient = async (id) => {
     const strip = (s) => ({ ...s, clientIds: s.clientIds.filter(cid => cid !== id), exceptions: (s.exceptions || []).filter(cid => cid !== id) });
-    const affected = sessions.filter(s => s.clientIds.includes(id) || (s.exceptions || []).includes(id));
-    for (const s of affected) await store.upsertOne("gym_sessions", strip(s));
+    const affected = sessionsRef.current.filter(s => s.clientIds.includes(id) || (s.exceptions || []).includes(id));
+    for (const s of affected) await persistSession(s, strip(s));
     setSessions(prev => prev.map(s => (s.clientIds.includes(id) || (s.exceptions || []).includes(id)) ? strip(s) : s));
     await store.remove("gym_clients", id);
     setClients(prev => prev.filter(c => c.id !== id));
   };
+
+  const saveBanner = saveError && (
+    <div style={{position:"fixed",top:0,left:0,right:0,zIndex:10000,background:"var(--red)",color:"#fff",padding:"10px 16px",display:"flex",alignItems:"center",gap:12,fontSize:13,fontWeight:600,flexWrap:"wrap"}}>
+      <span style={{flex:1,minWidth:200}}>⚠ {saveError}</span>
+      <button onClick={()=>window.location.reload()} style={{background:"#fff",color:"var(--red)",border:"none",borderRadius:3,padding:"5px 12px",fontWeight:700,cursor:"pointer"}}>Refresh page</button>
+      <button onClick={()=>setSaveError("")} style={{background:"none",border:"none",color:"#fff",fontSize:16,cursor:"pointer"}}>✕</button>
+    </div>
+  );
 
   if (!dataReady) return (
     <>
@@ -1161,16 +1411,32 @@ export default function App() {
     </>
   );
 
+  if (loadFailed) return (
+    <>
+      <GlobalStyle />
+      <div className="login-wrap">
+        <div className="login-box" style={{textAlign:"center"}}>
+          <div style={{fontSize:40,marginBottom:12}}>📡</div>
+          <div className="bebas" style={{fontSize:24,color:"var(--text)",marginBottom:8}}>COULDN'T LOAD YOUR DATA</div>
+          <div style={{color:"var(--muted)",fontSize:13,marginBottom:20}}>Check your internet connection and try again. Nothing has been changed.</div>
+          <button className="btn-primary" onClick={()=>handleLogin(loadFailed)}>TRY AGAIN</button>
+          <div className="switch-link"><span onClick={()=>{ auth.clear(); setLoadFailed(null); }}>Sign out</span></div>
+        </div>
+      </div>
+    </>
+  );
+
   if (!user) return (
     <>
       <GlobalStyle />
-      <LoginScreen onLogin={handleLogin} />
+      <LoginScreen onLogin={handleLogin} notice={loginNotice} />
     </>
   );
 
   return (
     <>
       <GlobalStyle />
+      {saveBanner}
       {user.role === "trainer" && !previewClient
         ? <TrainerApp user={user} clients={clients} sessions={sessions} setSessions={setSessions} saveClients={saveClients} saveSessions={saveSessions} deleteClient={deleteClient} onLogout={logout} onPreviewClient={setPreviewClient} bluFAQ={bluFAQ} setBluFAQ={setBluFAQ} savedWorkouts={savedWorkouts} setSavedWorkouts={setSavedWorkouts} assignedWorkouts={assignedWorkouts} setAssignedWorkouts={setAssignedWorkouts} />
         : user.role === "trainer" && previewClient
@@ -1200,7 +1466,7 @@ export default function App() {
 }
 
 // ─── Login ────────────────────────────────────────────────────────────────────
-function LoginScreen({ onLogin }) {
+function LoginScreen({ onLogin, notice }) {
   const [email, setEmail] = useState("");
   const [pass, setPass] = useState("");
   const [err, setErr] = useState("");
@@ -1229,6 +1495,7 @@ function LoginScreen({ onLogin }) {
       <div className="login-box">
         <div className="bebas login-logo">ML FITNESS</div>
         <div className="login-sub">Scheduling Portal</div>
+        {notice && !err && <div className="error-msg">{notice}</div>}
         {err && <div className="error-msg">{err}</div>}
         <div className="field-label">Email</div>
         <input className="field-input" type="email" placeholder="you@email.com" value={email} onChange={e=>setEmail(e.target.value)} onKeyDown={e=>e.key==="Enter"&&submit()} />
@@ -1260,20 +1527,28 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
   const [reminder, setReminder] = useState(null);
 
   // Trainer settings that used to live on one device only — now synced through Supabase
-  const [recurringReminders, setRecurringReminders, hydrateReminders, remindersRef] = useSyncedSetting("recurring_reminders", "ml_recurring_reminders", []);
-  const [hiddenBlocks, setHiddenBlocks, hydrateHiddenBlocks, hiddenRef] = useSyncedSetting("hidden_blocks", "ml_hidden_blocks", {});
-  const [agentInstructions, setAgentInstructions, hydrateInstructions, instructionsRef] = useSyncedSetting("agent_instructions", "ml_agent_instructions", "");
-  useEffect(() => {
-    loadSettings(["recurring_reminders", "hidden_blocks", "agent_instructions"]).then(remote => {
-      const sync = (key, ref, hydrate, set) => {
-        if (remote[key] !== undefined && !isEmptySetting(remote[key])) hydrate(remote[key]);
-        else if (!isEmptySetting(ref.current)) set(ref.current); // first run: publish this device's copy
+  const [recurringReminders, setRecurringReminders, hydrateReminders, remindersRef, remindersReady] = useSyncedSetting("recurring_reminders", "ml_recurring_reminders", []);
+  const [hiddenBlocks, setHiddenBlocks, hydrateHiddenBlocks, hiddenRef, hiddenReady] = useSyncedSetting("hidden_blocks", "ml_hidden_blocks", {});
+  const [agentInstructions, setAgentInstructions, hydrateInstructions, instructionsRef, instructionsReady] = useSyncedSetting("agent_instructions", "ml_agent_instructions", "");
+
+  // Waitlist and notes: null until loaded, so nothing can be saved over the real values
+  const [waitlist, setWaitlist] = useState(null);
+  const [scheduleNotes, setScheduleNotes] = useState(null);
+
+  useEffect(() => loadSettingsWithRetry(
+    ["recurring_reminders", "hidden_blocks", "agent_instructions", "waitlist", "schedule_notes"],
+    (remote) => {
+      const sync = (key, ref, hydrate, markReady, set) => {
+        if (remote[key] !== undefined) hydrate(remote[key]);
+        else { markReady(); if (!isEmptySetting(ref.current)) set(ref.current); } // first run: publish this device's copy
       };
-      sync("recurring_reminders", remindersRef, hydrateReminders, setRecurringReminders);
-      sync("hidden_blocks", hiddenRef, hydrateHiddenBlocks, setHiddenBlocks);
-      sync("agent_instructions", instructionsRef, hydrateInstructions, setAgentInstructions);
-    });
-  }, []);
+      sync("recurring_reminders", remindersRef, hydrateReminders, remindersReady, setRecurringReminders);
+      sync("hidden_blocks", hiddenRef, hydrateHiddenBlocks, hiddenReady, setHiddenBlocks);
+      sync("agent_instructions", instructionsRef, hydrateInstructions, instructionsReady, setAgentInstructions);
+      setWaitlist(Array.isArray(remote.waitlist) ? remote.waitlist : []);
+      setScheduleNotes(remote.schedule_notes == null ? "" : String(remote.schedule_notes));
+    }
+  ), []);
 
   // Check recurring reminders (every 20s so a minute is never skipped; each fires once per day)
   const firedRef = useRef({});
@@ -1304,32 +1579,24 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
     });
   }, []);
 
-  const [waitlist, setWaitlist] = useState([]);
-  useEffect(() => {
-    sbFetch("app_settings?key=eq.waitlist").then(rows => {
-      if (rows && rows.length > 0) {
-        try { setWaitlist(JSON.parse(rows[0].value) || []); } catch {}
-      }
-    });
-  }, []);
   const saveWaitlist = (updated) => {
+    if (waitlist === null) { emitSaveEvent("notready", "waitlist"); return; }
     setWaitlist(updated);
-    sbFetch("app_settings", "POST", [{ key: "waitlist", value: JSON.stringify(updated) }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+    saveSetting("waitlist", updated, { onMerged: setWaitlist });
   };
 
-  const [scheduleNotes, setScheduleNotes] = useState("");
-  useEffect(() => {
-    sbFetch("app_settings?key=eq.schedule_notes").then(rows => {
-      if (rows && rows.length > 0) setScheduleNotes(rows[0].value || "");
-    });
-  }, []);
-  // Save notes once typing pauses, instead of on every keystroke
+  // Save notes once typing pauses (or straight away if the page is closed)
   const notesTimer = useRef(null);
+  const notesRef = useRef("");
   const saveScheduleNotes = (val) => {
+    if (scheduleNotes === null) return;
     setScheduleNotes(val);
+    notesRef.current = val;
     clearTimeout(notesTimer.current);
+    pendingSaves.set("schedule_notes", () => notesRef.current);
     notesTimer.current = setTimeout(() => {
-      sbFetch("app_settings", "POST", [{ key: "schedule_notes", value: val }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+      pendingSaves.delete("schedule_notes");
+      saveSetting("schedule_notes", notesRef.current, { onMerged: (v) => { notesRef.current = v; setScheduleNotes(v); } });
     }, 800);
   };
 
@@ -1351,7 +1618,7 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
       <div className="main-content" style={{overflowY:"auto"}}>
         <div style={{display:tab==="schedule"?"":"none"}}><TrainerSchedule clients={clients} sessions={sessions} setSessions={setSessions} saveSessions={saveSessions} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} /></div>
         <div style={{display:tab==="clients"?"":"none"}}><TrainerClients clients={clients} sessions={sessions} saveClients={saveClients} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} deleteClient={deleteClient} onPreviewClient={onPreviewClient} /></div>
-        <div style={{display:tab==="availability"?"":"none"}}><TrainerAvailability clients={clients} sessions={sessions} saveSessions={saveSessions} saveClients={saveClients} hiddenBlocks={hiddenBlocks} setHiddenBlocks={setHiddenBlocks} waitlist={waitlist} saveWaitlist={saveWaitlist} /></div>
+        <div style={{display:tab==="availability"?"":"none"}}><TrainerAvailability clients={clients} sessions={sessions} saveSessions={saveSessions} saveClients={saveClients} hiddenBlocks={hiddenBlocks} setHiddenBlocks={setHiddenBlocks} waitlist={waitlist || []} saveWaitlist={saveWaitlist} /></div>
         <div style={{display:tab==="progress"?"":"none"}}><TrainerProgress clients={clients} sessions={sessions} weekPlans={weekPlans} currentWeekIdx={currentWeekIdx} library={library} /></div>
         <div style={{display:tab==="exercises"?"":"none"}}><TrainerExercises weekPlans={weekPlans} setWeekPlans={setWeekPlans} currentWeekIdx={currentWeekIdx} setCurrentWeekIdx={setCurrentWeekIdx} autoWeekIdx={autoWeekIdx} library={library} setLibrary={setLibrary} /></div>
         <div style={{display:tab==="analytics"?"":"none"}}><TrainerAnalytics clients={clients} sessions={sessions} /></div>
@@ -1848,9 +2115,10 @@ function TrainerSchedule({ clients, sessions, setSessions, saveSessions, schedul
         <div className="section-header"><span className="section-title">📝 Notes</span></div>
         <div className="section-body" style={{paddingTop:8,paddingBottom:12}}>
           <textarea
-            value={scheduleNotes}
+            value={scheduleNotes ?? ""}
+            disabled={scheduleNotes === null}
             onChange={e => saveScheduleNotes(e.target.value)}
-            placeholder="Leave yourself notes here..."
+            placeholder={scheduleNotes === null ? "Loading notes..." : "Leave yourself notes here..."}
             style={{width:"100%",minHeight:80,background:"var(--charcoal)",border:"1px solid var(--border)",
               borderRadius:4,color:"var(--text)",fontSize:13,padding:"8px 10px",resize:"vertical",boxSizing:"border-box"}}
           />
@@ -2132,7 +2400,10 @@ function TrainerClients({ clients, sessions, saveClients, deleteClient, onPrevie
   const save = async () => {
     if (modal === "add") {
       if (!form.name.trim()) return alert("Please enter a name.");
-      const maxId = clients.reduce((max, c) => {
+      // Number new clients from what's actually in the database, so an ID is never reused
+      const serverIds = await sbFetch("clients?select=id");
+      if (serverIds === null) return alert("Couldn't reach the database — check your connection and try again.");
+      const maxId = [...clients, ...serverIds].reduce((max, c) => {
         const num = parseInt(c.id.replace("c",""));
         return !isNaN(num) && num > max ? num : max;
       }, 0);
@@ -2183,9 +2454,10 @@ function TrainerClients({ clients, sessions, saveClients, deleteClient, onPrevie
         <div className="section-header"><span className="section-title">📝 Notes</span></div>
         <div className="section-body" style={{paddingTop:8,paddingBottom:12}}>
           <textarea
-            value={scheduleNotes}
+            value={scheduleNotes ?? ""}
+            disabled={scheduleNotes === null}
             onChange={e => saveScheduleNotes(e.target.value)}
-            placeholder="Leave yourself notes here..."
+            placeholder={scheduleNotes === null ? "Loading notes..." : "Leave yourself notes here..."}
             style={{width:"100%",minHeight:80,background:"var(--charcoal)",border:"1px solid var(--border)",
               borderRadius:4,color:"var(--text)",fontSize:13,padding:"8px 10px",resize:"vertical",boxSizing:"border-box"}}
           />
@@ -4212,12 +4484,27 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
   const plansRef = useRef(weekPlans);
   useEffect(() => { libRef.current = library; }, [library]);
   useEffect(() => { plansRef.current = weekPlans; }, [weekPlans]);
-  const commitLibrary = (next) => { libRef.current = next; setLibrary(next); return saveSetting("exercise_library", next); };
-  const commitPlans = (next) => { plansRef.current = next; setWeekPlans(next); return saveSetting("week_plans", next); };
+  // Nothing is saved until the real library has loaded, so a failed load can't overwrite it
+  const loadedOk = useRef(false);
+  const [loadError, setLoadError] = useState(false);
+  const applyLibrary = (v) => { libRef.current = v; setLibrary(v); };
+  const applyPlans = (v) => { plansRef.current = v; setWeekPlans(v); };
+  const commitLibrary = (next) => {
+    if (!loadedOk.current) { emitSaveEvent("notready", "exercise_library"); return Promise.resolve(null); }
+    applyLibrary(next);
+    return saveSetting("exercise_library", next, { onMerged: applyLibrary });
+  };
+  const commitPlans = (next) => {
+    if (!loadedOk.current) { emitSaveEvent("notready", "week_plans"); return Promise.resolve(null); }
+    applyPlans(next);
+    return saveSetting("week_plans", next, { onMerged: applyPlans });
+  };
 
-  useEffect(() => {
+  const loadExercises = () => {
+    setLoading(true); setLoadError(false);
     (async () => {
       const saved = await loadSettings(["exercise_library", "week_plans"]);
+      if (saved === null) throw new Error("couldn't load exercise settings");
       const lib = saved.exercise_library;
       if (lib && typeof lib === "object" && !Array.isArray(lib) && Object.keys(lib).length > 0) {
         libRef.current = lib; setLibrary(lib);
@@ -4245,8 +4532,10 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
           plansRef.current = built; setWeekPlans(built);
         }
       }
-    })().catch(e => console.error("[Exercises] load error", e)).finally(() => setLoading(false));
-  }, []);
+      loadedOk.current = true;
+    })().catch(e => { console.error("[Exercises] load error", e); setLoadError(true); }).finally(() => setLoading(false));
+  };
+  useEffect(() => { loadExercises(); }, []);
 
   const saveWeekPlan = (weekIdx, newPlan) =>
     commitPlans(plansRef.current.map((p,i) => i === weekIdx ? newPlan : p));
@@ -4328,6 +4617,14 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
   const isCurrentWeek = activeWeekIdx === currentWeekIdx;
 
   if (loading) return <div style={{padding:40,color:"var(--muted)",textAlign:"center"}}>Loading...</div>;
+  if (loadError) return (
+    <div style={{padding:40,textAlign:"center"}}>
+      <div style={{fontSize:32,marginBottom:8}}>📡</div>
+      <div style={{color:"var(--text)",marginBottom:6}}>Couldn't load your exercise library.</div>
+      <div style={{color:"var(--muted)",fontSize:13,marginBottom:16}}>Check your connection. Nothing has been changed.</div>
+      <button className="btn-primary" style={{width:"auto",padding:"10px 24px"}} onClick={loadExercises}>Try again</button>
+    </div>
+  );
 
   return (
     <>
