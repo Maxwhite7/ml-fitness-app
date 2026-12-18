@@ -747,7 +747,7 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 // Token stored in localStorage so it persists across reloads
 const auth = {
   set(token) { localStorage.setItem("ml_jwt", token); },
-  clear() { localStorage.removeItem("ml_jwt"); },
+  clear() { localStorage.removeItem("ml_jwt"); localStorage.removeItem("ml_user"); },
   get token() { return localStorage.getItem("ml_jwt"); },
   async login(email, password) {
     const res = await fetch(SUPABASE_URL + "/functions/v1/get-token", {
@@ -764,6 +764,26 @@ const auth = {
     return data;
   }
 };
+// When a login token expires (seconds since 1970), or null if unknown
+const tokenExpiry = (token) => {
+  try {
+    const p = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(p + "=".repeat((4 - p.length % 4) % 4))).exp || null;
+  } catch { return null; }
+};
+
+// The signed-in user saved from last time, if their login is still valid
+const getSavedLogin = () => {
+  try {
+    const token = auth.token;
+    const saved = JSON.parse(localStorage.getItem("ml_user") || "null");
+    if (!token || !saved || !saved.role) return null;
+    const exp = tokenExpiry(token);
+    if (exp && Date.now() / 1000 > exp - 60) return null;
+    return saved;
+  } catch { return null; }
+};
+
 const TABLE_MAP = { gym_clients:"clients", gym_sessions:"sessions", gym_availability:"availability" };
 
 const sbFetch = async (path, method="GET", body=null, extraHeaders={}) => {
@@ -1017,7 +1037,7 @@ export default function App() {
   const [user, setUser] = useState(null); // { role:'trainer'|'client', ...data }
   const [clients, setClients] = useState([]);
   const [sessions, setSessions] = useState([]);
-  const [dataReady, setDataReady] = useState(true);
+  const [dataReady, setDataReady] = useState(() => !getSavedLogin());
   const [previewClient, setPreviewClient] = useState(null);
 
   // Blu FAQ — shared with every client, so it lives in Supabase (cached locally)
@@ -1056,8 +1076,8 @@ export default function App() {
   };
 
   // Load everything after login — the token is already stored by LoginScreen
-  const handleLogin = async (userData) => {
-    setUser(userData);
+  const handleLogin = async (loginData, { restoring = false } = {}) => {
+    const { password, ...userData } = loginData || {}; // never keep a password hash in the browser
     setDataReady(false);
     const isTrainer = userData.role === "trainer";
     try {
@@ -1066,6 +1086,10 @@ export default function App() {
         isTrainer ? store.get("gym_clients") : sbFetch(`clients?select=*&id=eq.${encodeURIComponent(userData.id)}`),
         store.get("gym_sessions"),
       ]);
+      // A saved login that the database no longer accepts → back to the sign-in screen
+      if (restoring && c === null && s === null) { auth.clear(); setDataReady(true); return; }
+      setUser(userData);
+      try { localStorage.setItem("ml_user", JSON.stringify(userData)); } catch {}
       if (c && c.length > 0) setClients(c);
       if (s && s.length > 0) setSessions(s);
 
@@ -1089,6 +1113,13 @@ export default function App() {
     } catch(e) { console.error("[Login] data fetch error", e); }
     setDataReady(true);
   };
+
+  // Reopening or refreshing the page: pick up the saved login instead of asking again
+  useEffect(() => {
+    const saved = getSavedLogin();
+    if (saved) handleLogin(saved, { restoring: true });
+    else auth.clear();
+  }, []);
 
   const logout = () => { auth.clear(); setUser(null); setPreviewClient(null); setClients([]); setSessions([]); };
 
@@ -2615,13 +2646,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
   const [dragOverWaitlist, setDragOverWaitlist] = useState(false);
 
   const [selectedWaitlistClient, setSelectedWaitlistClient] = useState(null); // clientId being placed from waitlist
-  const [showHistory, setShowHistory] = useState(false);
-  const [moveHistory, setMoveHistory] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ml_move_history") || "[]"); } catch { return []; }
-  });
-  useEffect(() => {
-    try { localStorage.setItem("ml_move_history", JSON.stringify(moveHistory.slice(0, 100))); } catch {}
-  }, [moveHistory]);
   const MONTH_ABBREVS_T = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 
   const getWeekMonday = (offset) => {
@@ -2641,11 +2665,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
 
   const currentMonday = getWeekMonday(trainerWeekOffset);
   const currentWeekKey = weekDateKey(currentMonday);
-  const logMove = (action, clientName, details) => {
-    const now = new Date();
-    const ts = now.toLocaleTimeString("en-CA", {hour:"2-digit",minute:"2-digit"}) + " " + now.toLocaleDateString("en-CA",{month:"short",day:"numeric"});
-    setMoveHistory(prev => [{ts, action, clientName, details, weekKey: currentWeekKey}, ...prev.slice(0, 99)]);
-  };
 
   useEffect(() => {
     // Fetch directly from Supabase availability table
@@ -2693,7 +2712,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
     }
     const changedSession = updated.find(s=>s.id===session.id);
     await saveSessions(updated, changedSession);
-    logMove(alreadyIn ? "Removed" : "Added", shortName(selectedClient, clients), `${alreadyIn?"from":"to"} ${session.date} ${session.time}`);
     setAssignFeedback(alreadyIn ? "" : session.date + " " + session.time);
     setTimeout(() => setAssignFeedback(""), 2000);
   };
@@ -2706,52 +2724,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
       <div className="page-header">
         <div className="bebas page-title">AVAILABILITY</div>
         <div className="page-subtitle">Click a client to assign them to sessions</div>
-      </div>
-
-      {/* Move History Panel */}
-      <div className="section" style={{marginBottom:12}}>
-        <div
-          onClick={()=>setShowHistory(h=>!h)}
-          style={{display:"flex",justifyContent:"space-between",alignItems:"center",
-            padding:"10px 16px",cursor:"pointer",userSelect:"none"}}
-        >
-          <span className="section-title" style={{fontSize:13}}>
-            📋 Move History {moveHistory.filter(m=>m.weekKey===currentWeekKey).length > 0 ? `(${moveHistory.filter(m=>m.weekKey===currentWeekKey).length})` : ""}
-          </span>
-          <div style={{display:"flex",gap:12,alignItems:"center"}}>
-            {moveHistory.length > 0 && (
-              <span
-                onClick={e=>{e.stopPropagation(); setMoveHistory([]); }}
-                style={{fontSize:11,color:"var(--muted)",cursor:"pointer",textDecoration:"underline"}}
-              >Clear</span>
-            )}
-            <span style={{color:"var(--muted)",fontSize:12}}>{showHistory?"▲":"▼"}</span>
-          </div>
-        </div>
-        {showHistory && (
-          <div style={{maxHeight:220,overflowY:"auto",borderTop:"1px solid var(--border)"}}>
-            {moveHistory.filter(m => m.weekKey === currentWeekKey).length === 0
-              ? <div style={{padding:"20px",textAlign:"center",color:"var(--muted)",fontSize:12}}>No moves recorded for this week.</div>
-              : moveHistory.filter(m => m.weekKey === currentWeekKey).map((m, i) => (
-                  <div key={i} style={{
-                    display:"flex",alignItems:"center",gap:10,
-                    padding:"9px 16px",borderBottom:"1px solid var(--border)",
-                    background: i===0?"#3ec9c908":"transparent"
-                  }}>
-                    <div style={{
-                      fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:0.5,
-                      color: m.action==="Removed"?"var(--red)":m.action==="→ Waitlist"?"#f59e0b":m.action==="Moved"?"var(--accent)":"var(--green)",
-                      minWidth:60
-                    }}>{m.action}</div>
-                    <div style={{fontSize:12,fontWeight:600,color:"var(--text)",flex:1}}>
-                      {m.clientName} <span style={{color:"var(--muted)",fontWeight:400}}>{m.details}</span>
-                    </div>
-                    <div style={{fontSize:10,color:"var(--muted)",whiteSpace:"nowrap"}}>{m.ts}</div>
-                  </div>
-                ))
-            }
-          </div>
-        )}
       </div>
 
       {/* Week selector */}
@@ -3095,7 +3067,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                                   sess.id===s.id ? {...sess, clientIds: sess.clientIds.filter(id=>id!==selectedClient.id)} : sess
                                 );
                                 saveSessions(updated, updated.find(x=>x.id===s.id));
-                                logMove("→ Waitlist", shortName(selectedClient, clients), `from ${s.date} ${s.time}`);
                                 saveWaitlist([...waitlist, {clientId: selectedClient.id, name: shortName(selectedClient, clients)}]);
                               }}
                               style={{
@@ -3167,8 +3138,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                               sess.id===s.id ? {...sess, clientIds:[...sess.clientIds, selectedWaitlistClient]} : sess
                             );
                             saveSessions(updated, updated.find(x=>x.id===s.id));
-                            const wlClient = clients.find(c=>c.id===selectedWaitlistClient);
-                            if (wlClient) logMove("Booked", shortName(wlClient, clients), `from waitlist to ${s.date} ${s.time}`);
                             saveWaitlist(waitlist.filter(w=>w.clientId!==selectedWaitlistClient));
                             setSelectedWaitlistClient(null);
                             return;
@@ -3192,12 +3161,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                             await saveSessions(updated, updated.find(x=>x.id===draggedClient.fromSessionId));
                           }
                           await saveSessions(updated, updated.find(x=>x.id===s.id));
-                          const dragClient = clients.find(c=>c.id===draggedClient.clientId);
-                          const fromSess = sessions.find(x=>x.id===draggedClient.fromSessionId);
-                          if (dragClient) {
-                            if (fromSess) logMove("Moved", shortName(dragClient, clients), `${fromSess.date} ${fromSess.time} → ${s.date} ${s.time}`);
-                            else logMove("Booked", shortName(dragClient, clients), `to ${s.date} ${s.time}`);
-                          }
                           saveWaitlist(waitlist.filter(w=>w.clientId!==draggedClient.clientId));
                           setDraggedClient(null);
                         }}
@@ -3304,8 +3267,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                     );
                     saveSessions(updated, updated.find(x=>x.id===draggedClient.fromSessionId));
                   }
-                  const fromSess2 = sessions.find(x=>x.id===draggedClient.fromSessionId);
-                  if (fromSess2) logMove("→ Waitlist", shortName(cl, clients), `from ${fromSess2.date} ${fromSess2.time}`);
                   saveWaitlist([...waitlist, {clientId: draggedClient.clientId, name: shortName(cl, clients)}]);
                   setDraggedClient(null);
                 }}
@@ -3498,7 +3459,6 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
   const [checkedExercises, setCheckedExercises] = useState({});
 
   const currentWeekPlan = (weekPlans && weekPlans[currentWeekIdx]) || [];
-  const [currentExerciseIdx, setCurrentExerciseIdx] = useState(null); // null = hidden
   const [queuedExercisesMap, setQueuedExercisesMap] = useState({}); // keyed by clientId
   const [doneTodayMap, setDoneTodayMap] = useState({}); // keyed by clientId
   const [draggedExercise, setDraggedExercise] = useState(null);
@@ -3997,54 +3957,6 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
               </div>
             )}
 
-            {/* Next Exercise Banner - inline at top */}
-            {currentExerciseIdx !== null && currentWeekPlan.length > 0 && (() => {
-              const exercise = currentWeekPlan[currentExerciseIdx];
-              return (
-                <div style={{
-                  background:"var(--charcoal)",
-                  borderBottom:"2px solid var(--accent)",
-                  padding:"16px 28px",
-                  display:"flex",
-                  alignItems:"center",
-                  justifyContent:"space-between",
-                  gap:20
-                }}>
-                  <div>
-                    <div style={{fontSize:11,textTransform:"uppercase",letterSpacing:3,color:"var(--muted)",marginBottom:4}}>
-                      Next Exercise — {currentExerciseIdx + 1} of {currentWeekPlan.length}
-                    </div>
-                    <div className="bebas" style={{fontSize:42,color:"var(--accent)",letterSpacing:3,lineHeight:1}}>
-                      {exercise}
-                    </div>
-                  </div>
-                  <div style={{display:"flex",gap:8,alignItems:"center"}}>
-                    {currentExerciseIdx > 0 && (
-                      <div onClick={()=>setCurrentExerciseIdx(i=>i-1)}
-                        style={{padding:"8px 16px",borderRadius:4,cursor:"pointer",background:"var(--panel)",border:"1px solid var(--border)",color:"var(--text)",fontSize:13}}>
-                        &larr; Prev
-                      </div>
-                    )}
-                    {currentExerciseIdx < currentWeekPlan.length - 1 ? (
-                      <div onClick={()=>setCurrentExerciseIdx(i=>i+1)}
-                        style={{padding:"8px 20px",borderRadius:4,cursor:"pointer",background:"var(--accent)",color:"var(--black)",fontSize:13,fontWeight:700}}>
-                        Next &rarr;
-                      </div>
-                    ) : (
-                      <div onClick={()=>setCurrentExerciseIdx(null)}
-                        style={{padding:"8px 20px",borderRadius:4,cursor:"pointer",background:"var(--green)",color:"var(--black)",fontSize:13,fontWeight:700}}>
-                        Done ✓
-                      </div>
-                    )}
-                    <div onClick={()=>setCurrentExerciseIdx(null)}
-                      style={{padding:"8px 12px",borderRadius:4,cursor:"pointer",border:"1px solid var(--border)",color:"var(--muted)",fontSize:13}}>
-                      ✕
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
             {/* Muscle group anchor nav */}
             <div style={{display:"flex",flexWrap:"wrap",gap:0,borderBottom:"1px solid var(--border)",position:"sticky",top:0,background:"var(--panel)",zIndex:10}}>
               {Object.keys(library || ALL_EXERCISES_DEFAULT).map(group => {
@@ -4294,53 +4206,59 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
   const dragItem = useRef(null);
   const dragOverItem = useRef(null);
 
+  // The library and the week plans are each saved as one record in app_settings,
+  // so a save is all-or-nothing and edits to built-in exercises stick.
+  const libRef = useRef(library);
+  const plansRef = useRef(weekPlans);
+  useEffect(() => { libRef.current = library; }, [library]);
+  useEffect(() => { plansRef.current = weekPlans; }, [weekPlans]);
+  const commitLibrary = (next) => { libRef.current = next; setLibrary(next); return saveSetting("exercise_library", next); };
+  const commitPlans = (next) => { plansRef.current = next; setWeekPlans(next); return saveSetting("week_plans", next); };
+
   useEffect(() => {
-    sbFetch("exercise_library?select=*").then(async rows => {
-      // Always start with full defaults so the list is never empty
-      const lib = {};
-      Object.entries(ALL_EXERCISES_DEFAULT).forEach(([group, exs]) => {
-        lib[group] = [...exs];
-      });
-
-      // If DB has rows, append any custom exercises not already in defaults
-      if (rows && rows.length > 0) {
-        rows.forEach(r => {
-          if (!lib[r.group]) lib[r.group] = [];
-          const alreadyIn = lib[r.group].includes(r.exercise);
-          if (!alreadyIn) lib[r.group].push(r.exercise);
+    (async () => {
+      const saved = await loadSettings(["exercise_library", "week_plans"]);
+      const lib = saved.exercise_library;
+      if (lib && typeof lib === "object" && !Array.isArray(lib) && Object.keys(lib).length > 0) {
+        libRef.current = lib; setLibrary(lib);
+      } else {
+        // First run: built-in list plus any custom exercises from the old table
+        const rows = await sbFetch("exercise_library?select=*");
+        const built = {};
+        Object.entries(ALL_EXERCISES_DEFAULT).forEach(([group, exs]) => { built[group] = [...exs]; });
+        (rows || []).forEach(r => {
+          if (!r.group || !r.exercise) return;
+          if (!built[r.group]) built[r.group] = [];
+          if (!built[r.group].includes(r.exercise)) built[r.group].push(r.exercise);
         });
+        libRef.current = built; setLibrary(built);
       }
-
-      setLibrary(lib);
-    });
-    sbFetch("exercise_week_plans?select=*&order=weekIdx.asc,position.asc").then(rows => {
-      if (rows && rows.length > 0) {
-        const plans = Array.from({length:NUM_WEEKS}, ()=>[]);
-        rows.forEach(r => { if (plans[r.weekIdx]) plans[r.weekIdx].push(r.exercise); });
-        setWeekPlans(plans);
+      const plans = saved.week_plans;
+      if (Array.isArray(plans) && plans.length === NUM_WEEKS) {
+        plansRef.current = plans; setWeekPlans(plans);
+      } else {
+        // First run: read the old week-plan table
+        const rows = await sbFetch("exercise_week_plans?select=*&order=weekIdx.asc,position.asc");
+        if (rows && rows.length > 0) {
+          const built = Array.from({length:NUM_WEEKS}, ()=>[]);
+          rows.forEach(r => { if (built[r.weekIdx]) built[r.weekIdx].push(r.exercise); });
+          plansRef.current = built; setWeekPlans(built);
+        }
       }
-      setLoading(false);
-    }).catch(()=>setLoading(false));
+    })().catch(e => console.error("[Exercises] load error", e)).finally(() => setLoading(false));
   }, []);
 
-  const saveWeekPlan = async (weekIdx, newPlan) => {
-    const updated = weekPlans.map((p,i)=>i===weekIdx?newPlan:p);
-    setWeekPlans(updated);
-    // Delete and reinsert
-    await sbFetch(`exercise_week_plans?weekIdx=eq.${weekIdx}`, "DELETE");
-    if (newPlan.length > 0) {
-      const rows = newPlan.map((exercise,position)=>({ weekIdx, exercise, position }));
-      await sbFetch("exercise_week_plans", "POST", rows, { Prefer: "return=minimal" });
-    }
-  };
+  const saveWeekPlan = (weekIdx, newPlan) =>
+    commitPlans(plansRef.current.map((p,i) => i === weekIdx ? newPlan : p));
 
   const addToWeek = async (weekIdx, exercise) => {
-    if (weekPlans[weekIdx].includes(exercise)) return;
-    await saveWeekPlan(weekIdx, [...weekPlans[weekIdx], exercise]);
+    const plan = plansRef.current[weekIdx] || [];
+    if (plan.includes(exercise)) return;
+    await saveWeekPlan(weekIdx, [...plan, exercise]);
   };
 
   const removeFromWeek = async (weekIdx, exercise) => {
-    await saveWeekPlan(weekIdx, weekPlans[weekIdx].filter(e=>e!==exercise));
+    await saveWeekPlan(weekIdx, (plansRef.current[weekIdx] || []).filter(e=>e!==exercise));
   };
 
   const [editingExercise, setEditingExercise] = useState(null);
@@ -4348,72 +4266,43 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
   const renameExercise = async (group, oldName, newName) => {
     newName = newName.trim();
     if (!newName || newName === oldName) { setEditingExercise(null); return; }
-    const updated = { ...library, [group]: library[group].map(e => e === oldName ? newName : e) };
-    setLibrary(updated);
-    const updatedPlans = weekPlans.map(plan => plan.map(e => e === oldName ? newName : e));
-    setWeekPlans(updatedPlans);
+    const lib = libRef.current;
+    if ((lib[group] || []).includes(newName)) { alert(`"${newName}" is already in ${group}.`); return; }
     setEditingExercise(null);
-    await sbFetch(`exercise_library?group=eq.${encodeURIComponent(group)}&exercise=eq.${encodeURIComponent(oldName)}`, "PATCH", { exercise: newName });
-    await sbFetch(`exercise_week_plans?exercise=eq.${encodeURIComponent(oldName)}`, "PATCH", { exercise: newName });
+    await commitLibrary({ ...lib, [group]: lib[group].map(e => e === oldName ? newName : e) });
+    await commitPlans(plansRef.current.map(plan => plan.map(e => e === oldName ? newName : e)));
+    // Keep clients' logged progress attached to the new name
     await sbFetch(`progress?exercise=eq.${encodeURIComponent(oldName)}`, "PATCH", { exercise: newName });
     await sbFetch(`progress_history?exercise=eq.${encodeURIComponent(oldName)}`, "PATCH", { exercise: newName });
   };
 
   const removeExercise = async (group, exercise) => {
     if (!window.confirm(`Remove "${exercise}" from the library? This will also remove it from all week plans.`)) return;
-    const updated = { ...library, [group]: library[group].filter(e => e !== exercise) };
-    setLibrary(updated);
-    const updatedPlans = weekPlans.map(plan => plan.filter(e => e !== exercise));
-    setWeekPlans(updatedPlans);
-    // Rewrite full group so positions stay correct
-    await sbFetch(`exercise_library?group=eq.${encodeURIComponent(group)}`, "DELETE");
-    const rows = updated[group].map((ex) => ({ group, exercise: ex }));
-    if (rows.length > 0) await sbFetch("exercise_library", "POST", rows, { Prefer: "return=minimal" });
-    await sbFetch(`exercise_week_plans?exercise=eq.${encodeURIComponent(exercise)}`, "DELETE");
+    const lib = libRef.current;
+    await commitLibrary({ ...lib, [group]: lib[group].filter(e => e !== exercise) });
+    await commitPlans(plansRef.current.map(plan => plan.filter(e => e !== exercise)));
   };
 
   const addToLibrary = async () => {
     if (!newExName.trim()) return;
     const name = newExName.trim();
-    const groupExs = [...(library[newExGroup] || [])];
+    const lib = libRef.current;
+    const groupExs = [...(lib[newExGroup] || [])];
+    if (groupExs.includes(name)) { alert(`"${name}" is already in ${newExGroup}.`); return; }
     let insertIdx = groupExs.length;
     if (newExSubGroup) {
       const headerIdx = groupExs.indexOf(newExSubGroup);
       if (headerIdx !== -1) {
-        let endIdx = groupExs.findIndex((e, i) => i > headerIdx && e.startsWith("—"));
+        const endIdx = groupExs.findIndex((e, i) => i > headerIdx && e.startsWith("—"));
         insertIdx = endIdx === -1 ? groupExs.length : endIdx;
       }
     }
     groupExs.splice(insertIdx, 0, name);
-    const updated = { ...library, [newExGroup]: groupExs };
-    setLibrary(updated);
     setNewExName("");
     setExSaveStatus("saving");
-
-    const rows = groupExs.map((exercise) => ({ group: newExGroup, exercise }));
-    console.log("[Library] Saving", rows.length, "rows for group", newExGroup);
-
-    // Try upsert first (safe — never deletes)
-    let result = await sbFetch("exercise_library", "POST", rows, {
-      Prefer: "resolution=merge-duplicates,return=minimal",
-      "on_conflict": "group,exercise"
-    });
-
-    if (result === null) {
-      console.warn("[Library] Upsert failed, trying delete+reinsert");
-      await sbFetch(`exercise_library?group=eq.${encodeURIComponent(newExGroup)}`, "DELETE");
-      result = await sbFetch("exercise_library", "POST", rows, { Prefer: "return=minimal" });
-    }
-
-    if (result === null) {
-      console.error("[Library] Save failed completely for", newExGroup);
-      setExSaveStatus("error");
-      setTimeout(() => setExSaveStatus(null), 4000);
-    } else {
-      console.log("[Library] Saved successfully");
-      setExSaveStatus("saved");
-      setTimeout(() => setExSaveStatus(null), 2500);
-    }
+    const result = await commitLibrary({ ...lib, [newExGroup]: groupExs });
+    setExSaveStatus(result === null ? "error" : "saved");
+    setTimeout(() => setExSaveStatus(null), result === null ? 4000 : 2500);
   };
 
   const allExercises = Object.entries(library).flatMap(([group, exs]) => exs.filter(e=>!e.startsWith("—")).map(e => ({ exercise: e, group })));
@@ -4421,19 +4310,13 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
   const reorderExercise = async (group) => {
     if (dragItem.current === null || dragOverItem.current === null) return;
     if (dragItem.current === dragOverItem.current) { dragItem.current = null; dragOverItem.current = null; return; }
-    const groupExercises = [...(library[group] || [])];
-    const fromIdx = dragItem.current;
-    const toIdx = dragOverItem.current;
-    const moved = groupExercises.splice(fromIdx, 1)[0];
-    groupExercises.splice(toIdx, 0, moved);
+    const lib = libRef.current;
+    const groupExercises = [...(lib[group] || [])];
+    const moved = groupExercises.splice(dragItem.current, 1)[0];
+    groupExercises.splice(dragOverItem.current, 0, moved);
     dragItem.current = null;
     dragOverItem.current = null;
-    const newLib = { ...library, [group]: groupExercises };
-    setLibrary(newLib);
-    // Persist new order — delete and re-insert
-    await sbFetch(`exercise_library?group=eq.${encodeURIComponent(group)}`, "DELETE");
-    const rows = groupExercises.filter(e => !e.startsWith("—")).map((exercise) => ({ group, exercise }));
-    if (rows.length > 0) await sbFetch("exercise_library", "POST", rows, { Prefer: "return=minimal" });
+    await commitLibrary({ ...lib, [group]: groupExercises });
   };
 
   const filteredLib = searchLib
@@ -4521,7 +4404,7 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
               <button className="btn-primary" style={{width:"auto",padding:"8px 16px",fontSize:13}} onClick={addToLibrary}>+ Add</button>
               {exSaveStatus === "saving" && <span style={{fontSize:12,color:"var(--muted)"}}>Saving...</span>}
               {exSaveStatus === "saved" && <span style={{fontSize:12,color:"var(--accent)"}}>✓ Saved</span>}
-              {exSaveStatus === "error" && <span style={{fontSize:12,color:"var(--red)"}}>⚠ Save failed — check console</span>}
+              {exSaveStatus === "error" && <span style={{fontSize:12,color:"var(--red)"}}>⚠ Save failed — check your connection</span>}
             </div>
             {/* Exercise list with add-to-week buttons */}
             {filteredLib.map(({exercise, group}) => {
