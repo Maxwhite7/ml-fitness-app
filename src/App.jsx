@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, Fragment } from "react";
+import { useState, useEffect, useRef, useCallback, Fragment } from "react";
 
 const BluIcon = ({ size = 20 }) => (
   <svg width={size} height={size} viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -732,7 +732,7 @@ const GlobalStyle = () => (
 );
 
 // ─── Supabase ─────────────────────────────────────────────────────────────────
-// Hash password using SHA-256 (one-way, irreversible)
+// Hash password using SHA-256 — must match what the get-token edge function compares against
 const hashPassword = async (password) => {
   const msgBuffer = new TextEncoder().encode(password);
   const hashBuffer = await crypto.subtle.digest("SHA-256", msgBuffer);
@@ -797,6 +797,115 @@ const sbFetch = async (path, method="GET", body=null, extraHeaders={}) => {
   }
 };
 
+// ─── Shared helpers ───────────────────────────────────────────────────────────
+// Random, non-guessable password (no look-alike characters like 0/O or 1/l)
+const generatePassword = () => {
+  const chars = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+  const bytes = new Uint32Array(10);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => chars[b % chars.length]).join("");
+};
+
+// Date → "YYYY-MM-DD" in local time
+const dateKeyOf = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+const todayISO = () => dateKeyOf(new Date());
+
+// Availability slots may come back as an array or a JSON string
+const parseSlots = (slots) => {
+  if (Array.isArray(slots)) return slots;
+  if (typeof slots === "string" && slots) { try { return JSON.parse(slots) || []; } catch { return []; } }
+  return [];
+};
+
+// Session rows are stored with array fields as JSON strings
+const serializeSession = (s) => ({
+  ...s,
+  clientIds: Array.isArray(s.clientIds) ? JSON.stringify(s.clientIds) : (s.clientIds ?? "[]"),
+  exceptions: Array.isArray(s.exceptions) ? JSON.stringify(s.exceptions) : (s.exceptions ?? "[]"),
+});
+
+// First name, unless another client shares it — then the full name (e.g. "Max B" vs "Max L")
+const _firstNameCounts = new WeakMap();
+function shortName(c, clients) {
+  if (!c || !c.name) return "";
+  const first = c.name.split(" ")[0];
+  if (!clients) return first;
+  let counts = _firstNameCounts.get(clients);
+  if (!counts) {
+    counts = {};
+    clients.forEach(x => { const f = (x.name||"").split(" ")[0].toLowerCase(); counts[f] = (counts[f]||0) + 1; });
+    _firstNameCounts.set(clients, counts);
+  }
+  return counts[first.toLowerCase()] > 1 ? c.name : first;
+}
+
+// Find a client by a spoken/typed name. Exact match first, then "starts with", then "contains".
+function findClientByName(clients, name) {
+  const q = (name || "").trim().toLowerCase();
+  if (!q) return { client: null, matches: [] };
+  const exact = clients.filter(c => c.name.toLowerCase() === q);
+  if (exact.length === 1) return { client: exact[0], matches: exact };
+  const starts = clients.filter(c => c.name.toLowerCase().startsWith(q));
+  if (starts.length === 1) return { client: starts[0], matches: starts };
+  const contains = clients.filter(c => c.name.toLowerCase().includes(q));
+  if (contains.length === 1) return { client: contains[0], matches: contains };
+  const matches = exact.length ? exact : starts.length ? starts : contains;
+  return { client: null, matches };
+}
+
+// Shared app settings stored in the Supabase app_settings table (one row per key, JSON value)
+const saveSetting = (key, value) =>
+  sbFetch("app_settings", "POST", [{ key, value: JSON.stringify(value) }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+
+const loadSettings = async (keys) => {
+  const rows = await sbFetch(`app_settings?key=in.(${keys.join(",")})`);
+  const out = {};
+  (rows || []).forEach(r => { try { out[r.key] = JSON.parse(r.value); } catch { out[r.key] = r.value; } });
+  return out;
+};
+
+// A setting kept in sync across devices: cached in localStorage, saved to Supabase on every change.
+function useSyncedSetting(key, localKey, fallback) {
+  const [val, setVal] = useState(() => {
+    try {
+      const raw = localStorage.getItem(localKey);
+      if (raw == null) return fallback;
+      try { return JSON.parse(raw); } catch { return typeof fallback === "string" ? raw : fallback; }
+    } catch { return fallback; }
+  });
+  const ref = useRef(val);
+  const timer = useRef(null);
+  const cache = (v) => { try { localStorage.setItem(localKey, JSON.stringify(v)); } catch {} };
+  const set = useCallback((next) => {
+    const v = typeof next === "function" ? next(ref.current) : next;
+    ref.current = v; setVal(v); cache(v);
+    // Short delay so typing doesn't send a request per keystroke
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => saveSetting(key, ref.current), 500);
+  }, [key]);
+  // Replace the value with what's on the server (no save back)
+  const hydrate = useCallback((v) => { ref.current = v; setVal(v); cache(v); }, []);
+  return [val, set, hydrate, ref];
+}
+
+// Is a setting value "empty"? Used when migrating values that so far only lived on one device.
+const isEmptySetting = (v) => v == null || v === "" || (Array.isArray(v) && v.length === 0) || (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0);
+
+// Calls our own /api/chat function (which holds the Anthropic key and picks the model)
+const callClaude = async ({ system, messages, max_tokens = 1000 }) => {
+  const res = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + (auth.token || "") },
+    body: JSON.stringify({ system, messages, max_tokens }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = (data && data.error && (data.error.message || data.error)) || `AI request failed (${res.status})`;
+    throw new Error(typeof msg === "string" ? msg : "AI request failed");
+  }
+  return data;
+};
+
 // ─── Storage helpers ──────────────────────────────────────────────────────────
 const store = {
   async get(key) {
@@ -828,13 +937,7 @@ const store = {
         console.warn("[store.set] Bulk session save blocked — use upsertOne instead");
         return;
       }
-      // Ensure array fields are serialized for sessions
-      const rows = key === "gym_sessions" ? val.map(r => ({
-        ...r,
-        clientIds: Array.isArray(r.clientIds) ? JSON.stringify(r.clientIds) : r.clientIds,
-        exceptions: Array.isArray(r.exceptions) ? JSON.stringify(r.exceptions) : (r.exceptions ?? "[]"),
-      })) : val;
-      await sbFetch(table, "POST", rows, { 
+      await sbFetch(table, "POST", val, { 
         Prefer: "resolution=merge-duplicates,return=minimal" 
       });
     } catch(e) { console.error("store.set error:", e); }
@@ -844,13 +947,7 @@ const store = {
       const table = TABLE_MAP[key];
       if (!table) return;
       // Sessions: ensure array fields are JSON strings for Supabase text columns
-      if (key === "gym_sessions") {
-        row = {
-          ...row,
-          clientIds: Array.isArray(row.clientIds) ? JSON.stringify(row.clientIds) : row.clientIds,
-          exceptions: Array.isArray(row.exceptions) ? JSON.stringify(row.exceptions) : (row.exceptions ?? "[]"),
-        };
-      }
+      if (key === "gym_sessions") row = serializeSession(row);
       // Clients: INSERT new rows, PATCH existing rows
       if (key === "gym_clients" && row.id) {
         // Try PATCH first — if 0 rows updated, it's a new client, use POST
@@ -887,290 +984,9 @@ const store = {
   }
 };
 
-// ─── Seed data ────────────────────────────────────────────────────────────────
+// ─── Constants ────────────────────────────────────────────────────────────────
 const MAX_GROUP_SIZE = 7;
-const DAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
 const TIMES = ["7:00 AM","8:00 AM","9:00 AM","10:00 AM","11:00 AM","5:00 PM","6:00 PM","7:00 PM"];
-
-const seedClients = () => [
-  { id:"c1", name:"Abdel", email:"c1.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c2", name:"Adil", email:"c2.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c3", name:"Amelie", email:"c3.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c4", name:"Anna", email:"c4.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c5", name:"Anika", email:"c5.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c6", name:"Anthony", email:"c6.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c7", name:"Ashley", email:"c7.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c8", name:"Asma", email:"c8.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c9", name:"Aurelien", email:"c9.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c10", name:"Melissa", email:"c10.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c11", name:"Beer", email:"c11.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c12", name:"Caitlin", email:"c12.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c13", name:"Carla", email:"c13.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c14", name:"Carole M", email:"c14.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c15", name:"Celine", email:"c15.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c16", name:"Clara", email:"c16.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c17", name:"Claudio", email:"c17.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c18", name:"Chantal", email:"c18.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c19", name:"Cheryl", email:"c19.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c20", name:"Chris", email:"c20.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c21", name:"Daniel", email:"c21.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c22", name:"Genevieve", email:"c22.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c23", name:"Dave", email:"c23.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c24", name:"Dmytro", email:"c24.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c25", name:"Elaine", email:"c25.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c26", name:"Elise", email:"c26.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c27", name:"Elyse CH", email:"c27.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c28", name:"Elyse CO", email:"c28.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c29", name:"Erin", email:"c29.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c30", name:"Fabio", email:"c30.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c31", name:"Farah", email:"c31.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c32", name:"Foujane", email:"c32.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c33", name:"Gabby", email:"c33.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c34", name:"Gen", email:"c34.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c35", name:"Georges", email:"c35.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c36", name:"Hughes", email:"c36.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c37", name:"Isabelle", email:"c37.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c38", name:"Luc", email:"c38.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c39", name:"Isabelle2", email:"c39.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c40", name:"Lea", email:"c40.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c41", name:"Janine", email:"c41.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c42", name:"Pierre", email:"c42.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c43", name:"Jean", email:"c43.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c44", name:"Jose", email:"c44.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c45", name:"Jeremie", email:"c45.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c46", name:"Jess", email:"c46.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c47", name:"Joe", email:"c47.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c48", name:"Filo", email:"c48.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c49", name:"JohanneM", email:"c49.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c50", name:"John V", email:"c50.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c51", name:"John Scott", email:"c51.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c52", name:"Julie B", email:"c52.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c53", name:"Julien", email:"c53.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c54", name:"JP Grilli", email:"c54.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c55", name:"Karine", email:"c55.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c56", name:"Keiths", email:"c56.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c57", name:"Kevin", email:"c57.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c58", name:"Kim", email:"c58.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c59", name:"Louise", email:"c59.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c60", name:"Lizon", email:"c60.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c61", name:"Lynn", email:"c61.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c62", name:"Malina", email:"c62.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c63", name:"Malika", email:"c63.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c64", name:"Marc P", email:"c64.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c65", name:"Marco", email:"c65.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c66", name:"Marie", email:"c66.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c67", name:"Marianne", email:"c67.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c68", name:"Mateo", email:"c68.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c69", name:"Matthew", email:"c69.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c70", name:"Matthew2", email:"c70.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c71", name:"Mathis", email:"c71.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c72", name:"Matt G", email:"c72.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c73", name:"Maude", email:"c73.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c74", name:"Marie-Claude", email:"c74.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c75", name:"Mark", email:"c75.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c76", name:"Sienna", email:"c76.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c77", name:"Mary", email:"c77.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c78", name:"Maurizio", email:"c78.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c79", name:"Max B", email:"c79.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c80", name:"Max L", email:"c80.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c81", name:"Maxime", email:"c81.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c82", name:"Mehdi", email:"c82.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c83", name:"Meryen", email:"c83.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c84", name:"MichelleB", email:"c84.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c85", name:"MichelleS", email:"c85.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c86", name:"MichelleT", email:"c86.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c87", name:"Mike", email:"c87.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c88", name:"Mila", email:"c88.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c89", name:"Mireille", email:"c89.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c90", name:"Nada", email:"c90.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c91", name:"Nadine B", email:"c91.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c92", name:"Nafiseh", email:"c92.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c93", name:"Nancy D", email:"c93.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c94", name:"Nancy Y", email:"c94.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c95", name:"Nardine", email:"c95.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c96", name:"Natasha", email:"c96.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c97", name:"Nathalie P", email:"c97.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c98", name:"Nick", email:"c98.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c99", name:"Lucas", email:"c99.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c100", name:"Nishi", email:"c100.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c101", name:"Phil", email:"c101.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c102", name:"Matt", email:"c102.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c103", name:"Rachel", email:"c103.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c104", name:"Rachel2", email:"c104.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c105", name:"Rami", email:"c105.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c106", name:"Renelle", email:"c106.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c107", name:"ReneeM", email:"c107.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c108", name:"ReneeP", email:"c108.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c109", name:"Reuven", email:"c109.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c110", name:"Rodica", email:"c110.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c111", name:"Romy", email:"c111.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c112", name:"Rozita", email:"c112.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c113", name:"Sabrina", email:"c113.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c114", name:"Sandy", email:"c114.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c115", name:"Sarah", email:"c115.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c116", name:"Sam", email:"c116.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c117", name:"Mira", email:"c117.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c118", name:"Sean", email:"c118.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c119", name:"Simon", email:"c119.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c120", name:"Sita", email:"c120.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c121", name:"Sherriff", email:"c121.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c122", name:"Sonia", email:"c122.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c123", name:"Sophie", email:"c123.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c124", name:"Staci", email:"c124.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c125", name:"StephV", email:"c125.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c126", name:"Susan", email:"c126.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c127", name:"Susan/Klaus", email:"c127.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c128", name:"Klaus", email:"c128.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c129", name:"Sylvie", email:"c129.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c130", name:"Tanya", email:"c130.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c131", name:"Thierry", email:"c131.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c132", name:"Ujjaval", email:"c132.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c133", name:"Tyler", email:"c133.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c134", name:"Val Maheux", email:"c134.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-  { id:"c135", name:"Yannie", email:"c135.mlfit@gmail.com", sessionsTotal:0, sessionsUsed:0, active:true },
-];
-
-const seedSessions = () => [
-  { id:"s_2026-02-02_7", date:"2026-02-02", time:"7:00 AM", clientIds:["c9", "c49", "c72", "c97", "c10", "c109"], notes:"" },
-  { id:"s_2026-02-02_8", date:"2026-02-02", time:"8:00 AM", clientIds:["c18", "c133", "c106", "c58", "c134", "c96"], notes:"" },
-  { id:"s_2026-02-02_9", date:"2026-02-02", time:"9:00 AM", clientIds:["c56", "c129", "c59", "c118", "c67"], notes:"" },
-  { id:"s_2026-02-02_10", date:"2026-02-02", time:"10:00 AM", clientIds:["c71"], notes:"" },
-  { id:"s_2026-02-02_17", date:"2026-02-02", time:"5:00 PM", clientIds:["c6", "c47", "c48", "c64", "c119", "c16"], notes:"" },
-  { id:"s_2026-02-02_18", date:"2026-02-02", time:"6:00 PM", clientIds:["c2", "c63", "c14", "c69", "c82"], notes:"" },
-  { id:"s_2026-02-02_19", date:"2026-02-02", time:"7:00 PM", clientIds:["c1", "c70", "c31", "c35", "c75", "c76"], notes:"" },
-  { id:"s_2026-02-03_7", date:"2026-02-03", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-03_8", date:"2026-02-03", time:"8:00 AM", clientIds:["c8", "c24", "c125", "c135", "c58", "c89"], notes:"" },
-  { id:"s_2026-02-03_9", date:"2026-02-03", time:"9:00 AM", clientIds:["c83", "c15", "c61", "c68", "c118", "c122"], notes:"" },
-  { id:"s_2026-02-03_10", date:"2026-02-03", time:"10:00 AM", clientIds:["c126", "c41", "c42", "c43", "c44", "c98"], notes:"" },
-  { id:"s_2026-02-03_17", date:"2026-02-03", time:"5:00 PM", clientIds:["c113", "c49", "c51", "c108", "c26", "c91"], notes:"" },
-  { id:"s_2026-02-03_18", date:"2026-02-03", time:"6:00 PM", clientIds:["c29", "c39", "c88", "c82", "c17", "c50"], notes:"" },
-  { id:"s_2026-02-03_19", date:"2026-02-03", time:"7:00 PM", clientIds:["c13", "c30", "c4", "c53", "c57", "c124"], notes:"" },
-  { id:"s_2026-02-04_8", date:"2026-02-04", time:"8:00 AM", clientIds:["c62", "c122", "c83", "c87", "c11", "c109"], notes:"" },
-  { id:"s_2026-02-04_9", date:"2026-02-04", time:"9:00 AM", clientIds:["c75", "c90", "c67", "c100", "c20", "c56"], notes:"" },
-  { id:"s_2026-02-04_10", date:"2026-02-04", time:"10:00 AM", clientIds:["c35", "c113", "c119", "c110"], notes:"" },
-  { id:"s_2026-02-04_17", date:"2026-02-04", time:"5:00 PM", clientIds:["c47", "c48", "c55", "c64", "c37", "c38"], notes:"" },
-  { id:"s_2026-02-04_18", date:"2026-02-04", time:"6:00 PM", clientIds:["c2", "c27", "c69", "c92", "c96", "c103"], notes:"" },
-  { id:"s_2026-02-04_19", date:"2026-02-04", time:"7:00 PM", clientIds:["c14", "c21", "c22", "c114", "c70"], notes:"" },
-  { id:"s_2026-02-05_8", date:"2026-02-05", time:"8:00 AM", clientIds:["c9", "c8", "c24", "c125", "c109", "c89"], notes:"" },
-  { id:"s_2026-02-05_9", date:"2026-02-05", time:"9:00 AM", clientIds:["c126", "c20", "c26", "c107", "c68", "c106"], notes:"" },
-  { id:"s_2026-02-05_10", date:"2026-02-05", time:"10:00 AM", clientIds:["c63", "c41", "c42", "c129", "c60"], notes:"" },
-  { id:"s_2026-02-05_17", date:"2026-02-05", time:"5:00 PM", clientIds:["c50", "c51", "c108", "c134", "c88", "c93"], notes:"" },
-  { id:"s_2026-02-05_18", date:"2026-02-05", time:"6:00 PM", clientIds:["c29", "c39", "c33", "c124", "c34", "c49"], notes:"" },
-  { id:"s_2026-02-05_19", date:"2026-02-05", time:"7:00 PM", clientIds:["c13", "c45", "c53", "c115", "c71", "c4"], notes:"" },
-  { id:"s_2026-02-06_7", date:"2026-02-06", time:"7:00 AM", clientIds:["c11", "c10", "c72", "c97", "c57", "c109"], notes:"" },
-  { id:"s_2026-02-06_8", date:"2026-02-06", time:"8:00 AM", clientIds:["c61", "c119", "c132", "c135", "c66"], notes:"" },
-  { id:"s_2026-02-06_9", date:"2026-02-06", time:"9:00 AM", clientIds:["c43", "c44", "c56", "c126", "c130", "c77"], notes:"" },
-  { id:"s_2026-02-06_10", date:"2026-02-06", time:"10:00 AM", clientIds:["c113", "c100"], notes:"" },
-  { id:"s_2026-02-07_8", date:"2026-02-07", time:"8:00 AM", clientIds:["c6", "c30", "c97", "c121", "c78", "c87"], notes:"" },
-  { id:"s_2026-02-07_9", date:"2026-02-07", time:"9:00 AM", clientIds:["c17", "c37", "c38", "c134", "c92", "c90"], notes:"" },
-  { id:"s_2026-02-07_10", date:"2026-02-07", time:"10:00 AM", clientIds:["c21", "c22", "c75", "c76", "c14", "c114"], notes:"" },
-  { id:"s_2026-02-07_11", date:"2026-02-07", time:"11:00 AM", clientIds:["c89", "c70", "c53"], notes:"" },
-  { id:"s_2026-02-09_7", date:"2026-02-09", time:"7:00 AM", clientIds:["c9", "c49", "c72", "c109", "c10", "c96"], notes:"" },
-  { id:"s_2026-02-09_8", date:"2026-02-09", time:"8:00 AM", clientIds:["c8", "c135", "c133", "c122", "c60"], notes:"" },
-  { id:"s_2026-02-09_9", date:"2026-02-09", time:"9:00 AM", clientIds:["c32", "c56", "c100", "c107"], notes:"" },
-  { id:"s_2026-02-09_10", date:"2026-02-09", time:"10:00 AM", clientIds:["c119", "c124", "c1"], notes:"" },
-  { id:"s_2026-02-09_17", date:"2026-02-09", time:"5:00 PM", clientIds:["c47", "c48", "c64", "c93", "c16"], notes:"" },
-  { id:"s_2026-02-09_18", date:"2026-02-09", time:"6:00 PM", clientIds:["c2", "c14", "c63", "c101", "c102", "c82"], notes:"" },
-  { id:"s_2026-02-09_19", date:"2026-02-09", time:"7:00 PM", clientIds:["c35", "c45", "c75", "c76", "c21", "c22"], notes:"" },
-  { id:"s_2026-02-10_7", date:"2026-02-10", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-10_8", date:"2026-02-10", time:"8:00 AM", clientIds:["c24", "c18", "c119", "c58", "c125", "c133"], notes:"" },
-  { id:"s_2026-02-10_9", date:"2026-02-10", time:"9:00 AM", clientIds:["c15", "c68", "c61", "c118", "c20", "c110"], notes:"" },
-  { id:"s_2026-02-10_10", date:"2026-02-10", time:"10:00 AM", clientIds:["c41", "c42", "c60", "c27", "c126", "c129"], notes:"" },
-  { id:"s_2026-02-10_16", date:"2026-02-10", time:"4:00 PM", clientIds:["c43", "c44", "c45", "c50", "c12", "c134"], notes:"" },
-  { id:"s_2026-02-10_17", date:"2026-02-10", time:"5:00 PM", clientIds:["c51", "c37", "c38", "c91", "c113", "c108"], notes:"" },
-  { id:"s_2026-02-10_18", date:"2026-02-10", time:"6:00 PM", clientIds:["c82", "c29", "c39", "c40", "c53", "c17"], notes:"" },
-  { id:"s_2026-02-10_19", date:"2026-02-10", time:"7:00 PM", clientIds:["c4", "c30", "c7", "c31", "c70", "c13"], notes:"" },
-  { id:"s_2026-02-11_8", date:"2026-02-11", time:"8:00 AM", clientIds:["c11", "c89", "c72", "c135", "c109", "c106"], notes:"" },
-  { id:"s_2026-02-11_9", date:"2026-02-11", time:"9:00 AM", clientIds:["c122", "c56", "c67", "c75", "c90"], notes:"" },
-  { id:"s_2026-02-11_10", date:"2026-02-11", time:"10:00 AM", clientIds:["c83"], notes:"" },
-  { id:"s_2026-02-11_17", date:"2026-02-11", time:"5:00 PM", clientIds:["c47", "c57", "c55", "c64", "c93", "c44"], notes:"" },
-  { id:"s_2026-02-11_18", date:"2026-02-11", time:"6:00 PM", clientIds:["c2", "c34", "c69", "c116", "c117", "c92"], notes:"" },
-  { id:"s_2026-02-11_19", date:"2026-02-11", time:"7:00 PM", clientIds:["c14", "c49", "c114", "c21", "c22", "c118"], notes:"" },
-  { id:"s_2026-02-12_8", date:"2026-02-12", time:"8:00 AM", clientIds:["c8", "c9", "c24", "c125", "c133", "c96"], notes:"" },
-  { id:"s_2026-02-12_9", date:"2026-02-12", time:"9:00 AM", clientIds:["c59", "c68", "c126", "c128", "c20", "c71"], notes:"" },
-  { id:"s_2026-02-12_10", date:"2026-02-12", time:"10:00 AM", clientIds:["c41", "c42", "c60", "c130", "c63", "c129"], notes:"" },
-  { id:"s_2026-02-12_17", date:"2026-02-12", time:"5:00 PM", clientIds:["c23", "c50", "c134", "c51", "c108", "c119"], notes:"" },
-  { id:"s_2026-02-12_18", date:"2026-02-12", time:"6:00 PM", clientIds:["c124", "c29", "c39", "c40", "c101", "c102"], notes:"" },
-  { id:"s_2026-02-12_19", date:"2026-02-12", time:"7:00 PM", clientIds:["c7", "c45", "c70", "c13", "c115", "c1"], notes:"" },
-  { id:"s_2026-02-13_7", date:"2026-02-13", time:"7:00 AM", clientIds:["c11", "c49", "c57", "c72", "c109", "c97"], notes:"" },
-  { id:"s_2026-02-13_8", date:"2026-02-13", time:"8:00 AM", clientIds:["c66", "c132", "c135", "c133", "c89", "c26"], notes:"" },
-  { id:"s_2026-02-13_9", date:"2026-02-13", time:"9:00 AM", clientIds:["c32", "c83", "c67", "c61", "c126", "c100"], notes:"" },
-  { id:"s_2026-02-13_10", date:"2026-02-13", time:"10:00 AM", clientIds:["c20", "c131", "c12", "c113", "c106", "c10"], notes:"" },
-  { id:"s_2026-02-14_8", date:"2026-02-14", time:"8:00 AM", clientIds:["c23", "c30", "c35", "c97", "c87", "c121"], notes:"" },
-  { id:"s_2026-02-14_9", date:"2026-02-14", time:"9:00 AM", clientIds:["c70", "c37", "c38", "c75", "c76", "c92"], notes:"" },
-  { id:"s_2026-02-14_10", date:"2026-02-14", time:"10:00 AM", clientIds:["c14", "c6", "c17", "c134", "c114", "c90"], notes:"" },
-  { id:"s_2026-02-14_11", date:"2026-02-14", time:"11:00 AM", clientIds:["c78", "c80", "c31"], notes:"" },
-  { id:"s_2026-02-16_7", date:"2026-02-16", time:"7:00 AM", clientIds:["c9", "c10", "c72", "c49", "c97", "c109"], notes:"" },
-  { id:"s_2026-02-16_8", date:"2026-02-16", time:"8:00 AM", clientIds:["c66", "c133", "c134", "c135", "c122", "c8"], notes:"" },
-  { id:"s_2026-02-16_9", date:"2026-02-16", time:"9:00 AM", clientIds:["c56", "c57", "c118", "c32", "c112", "c111"], notes:"" },
-  { id:"s_2026-02-16_10", date:"2026-02-16", time:"10:00 AM", clientIds:["c41", "c60", "c130", "c129", "c85", "c36"], notes:"" },
-  { id:"s_2026-02-16_17", date:"2026-02-16", time:"5:00 PM", clientIds:["c47", "c48", "c119", "c51", "c108", "c64"], notes:"" },
-  { id:"s_2026-02-16_18", date:"2026-02-16", time:"6:00 PM", clientIds:["c2", "c63", "c101", "c102", "c21", "c14"], notes:"" },
-  { id:"s_2026-02-16_19", date:"2026-02-16", time:"7:00 PM", clientIds:["c35", "c70", "c45", "c6", "c75", "c76"], notes:"" },
-  { id:"s_2026-02-17_7", date:"2026-02-17", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-17_8", date:"2026-02-17", time:"8:00 AM", clientIds:["c109", "c24", "c46", "c26", "c73", "c123"], notes:"" },
-  { id:"s_2026-02-17_9", date:"2026-02-17", time:"9:00 AM", clientIds:["c15", "c110", "c131", "c118", "c106", "c67"], notes:"" },
-  { id:"s_2026-02-17_10", date:"2026-02-17", time:"10:00 AM", clientIds:["c27", "c41", "c60", "c59", "c90", "c71"], notes:"" },
-  { id:"s_2026-02-17_17", date:"2026-02-17", time:"5:00 PM", clientIds:["c43", "c44", "c103", "c74", "c113", "c93"], notes:"" },
-  { id:"s_2026-02-17_18", date:"2026-02-17", time:"6:00 PM", clientIds:["c29", "c50", "c57", "c53", "c39", "c40"], notes:"" },
-  { id:"s_2026-02-17_19", date:"2026-02-17", time:"7:00 PM", clientIds:["c4", "c30", "c17", "c13", "c78", "c31"], notes:"" },
-  { id:"s_2026-02-18_8", date:"2026-02-18", time:"8:00 AM", clientIds:["c125", "c72", "c18", "c62", "c135", "c89"], notes:"" },
-  { id:"s_2026-02-18_9", date:"2026-02-18", time:"9:00 AM", clientIds:["c56", "c61", "c90", "c113", "c105", "c75"], notes:"" },
-  { id:"s_2026-02-18_10", date:"2026-02-18", time:"10:00 AM", clientIds:["c83", "c85", "c119", "c17"], notes:"" },
-  { id:"s_2026-02-18_17", date:"2026-02-18", time:"5:00 PM", clientIds:["c47", "c48", "c55", "c64", "c37", "c38"], notes:"" },
-  { id:"s_2026-02-18_18", date:"2026-02-18", time:"6:00 PM", clientIds:["c2", "c33", "c34", "c27", "c92", "c49"], notes:"" },
-  { id:"s_2026-02-18_19", date:"2026-02-18", time:"7:00 PM", clientIds:["c14", "c45", "c39", "c40", "c114", "c69"], notes:"" },
-  { id:"s_2026-02-19_8", date:"2026-02-19", time:"8:00 AM", clientIds:["c24", "c133", "c58", "c89", "c11", "c109", "c105"], notes:"" },
-  { id:"s_2026-02-19_9", date:"2026-02-19", time:"9:00 AM", clientIds:["c68", "c126", "c128", "c106", "c67", "c130", "c110"], notes:"" },
-  { id:"s_2026-02-19_17", date:"2026-02-19", time:"5:00 PM", clientIds:["c43", "c44", "c51", "c134", "c88", "c103"], notes:"" },
-  { id:"s_2026-02-19_18", date:"2026-02-19", time:"6:00 PM", clientIds:["c29", "c50", "c98", "c23", "c101", "c102", "c71"], notes:"" },
-  { id:"s_2026-02-19_19", date:"2026-02-19", time:"7:00 PM", clientIds:["c4", "c124", "c13", "c70", "c115", "c111", "c63"], notes:"" },
-
-  { id:"s_2026-02-20_7", date:"2026-02-20", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-20_8", date:"2026-02-20", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-20_9", date:"2026-02-20", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-20_10", date:"2026-02-20", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-21_8", date:"2026-02-21", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-21_9", date:"2026-02-21", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-21_10", date:"2026-02-21", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-21_11", date:"2026-02-21", time:"11:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-23_7", date:"2026-02-23", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-23_8", date:"2026-02-23", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-23_9", date:"2026-02-23", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-23_10", date:"2026-02-23", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-23_17", date:"2026-02-23", time:"5:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-23_18", date:"2026-02-23", time:"6:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-23_19", date:"2026-02-23", time:"7:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-24_7", date:"2026-02-24", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-24_8", date:"2026-02-24", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-24_9", date:"2026-02-24", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-24_10", date:"2026-02-24", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-24_17", date:"2026-02-24", time:"5:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-24_18", date:"2026-02-24", time:"6:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-24_19", date:"2026-02-24", time:"7:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-25_7", date:"2026-02-25", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-25_8", date:"2026-02-25", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-25_9", date:"2026-02-25", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-25_10", date:"2026-02-25", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-25_17", date:"2026-02-25", time:"5:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-25_18", date:"2026-02-25", time:"6:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-25_19", date:"2026-02-25", time:"7:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-26_7", date:"2026-02-26", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-26_8", date:"2026-02-26", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-26_9", date:"2026-02-26", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-26_10", date:"2026-02-26", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-26_17", date:"2026-02-26", time:"5:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-26_18", date:"2026-02-26", time:"6:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-26_19", date:"2026-02-26", time:"7:00 PM", clientIds:[], notes:"" },
-  { id:"s_2026-02-27_7", date:"2026-02-27", time:"7:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-27_8", date:"2026-02-27", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-27_9", date:"2026-02-27", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-27_10", date:"2026-02-27", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-28_8", date:"2026-02-28", time:"8:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-28_9", date:"2026-02-28", time:"9:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-28_10", date:"2026-02-28", time:"10:00 AM", clientIds:[], notes:"" },
-  { id:"s_2026-02-28_11", date:"2026-02-28", time:"11:00 AM", clientIds:[], notes:"" },
-];
 
 // ─── Session count helper ─────────────────────────────────────────────────────
 // calcSessionsDone: sessions_baseline (manually set by trainer) + sessions completed after that snapshot date
@@ -1195,21 +1011,19 @@ function calcSessionsDone(client, sessions) {
   ).length;
   return baseline + completedSince;
 }
-function calcSessionsUsed(client, sessions) { return calcSessionsDone(client, sessions); }
 
 // ─── App ──────────────────────────────────────────────────────────────────────
 export default function App() {
   const [user, setUser] = useState(null); // { role:'trainer'|'client', ...data }
   const [clients, setClients] = useState([]);
   const [sessions, setSessions] = useState([]);
-  const [loaded, setLoaded] = useState(false);
+  const [dataReady, setDataReady] = useState(true);
   const [previewClient, setPreviewClient] = useState(null);
-  const [hiddenBlocks, setHiddenBlocks] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ml_hidden_blocks") || "{}"); } catch { return {}; }
-  });
-  const [bluFAQ, setBluFAQ] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ml_blu_faq") || "[]"); } catch { return []; }
-  });
+
+  // Blu FAQ — shared with every client, so it lives in Supabase (cached locally)
+  const [bluFAQ, setBluFAQ, hydrateBluFAQ] = useSyncedSetting("blu_faq", "ml_blu_faq", []);
+
+  // Saved workouts — keep the longer of the two local copies as a safety net
   const [savedWorkouts, setSavedWorkoutsRaw] = useState(() => {
     try {
       const a = JSON.parse(localStorage.getItem("ml_saved_workouts") || "[]");
@@ -1217,109 +1031,64 @@ export default function App() {
       return a.length >= b.length ? a : b;
     } catch { return []; }
   });
-  const _swRef = useRef([]);
-  useEffect(() => { _swRef.current = savedWorkouts; }, [savedWorkouts]);
-
+  const _swRef = useRef(savedWorkouts);
   const setSavedWorkouts = (val) => {
     const next = typeof val === "function" ? val(_swRef.current) : val;
+    _swRef.current = next;
     setSavedWorkoutsRaw(next);
     const json = JSON.stringify(next);
     try { localStorage.setItem("ml_saved_workouts", json); } catch {}
     try { localStorage.setItem("ml_saved_workouts_bak", json); } catch {}
     sbFetch("app_settings", "POST", [{ key: "saved_workouts", value: json }], { Prefer: "resolution=merge-duplicates,return=minimal" })
-      .then(r => console.log("[Save] saved_workouts →", r === null ? "FAILED ❌ (run SQL in Supabase)" : "OK ✓"));
+      .then(r => { if (r === null) console.warn("[Save] saved_workouts failed"); });
   };
-
-  // Load from Supabase on mount — only replace if Supabase has data
-  useEffect(() => {
-    sbFetch("app_settings?key=in.(saved_workouts,assigned_workouts)").then(rows => {
-      if (!rows) return;
-      rows.forEach(r => {
-        try {
-          if (r.key === "saved_workouts") {
-            const p = JSON.parse(r.value) || [];
-            if (p.length > 0) {
-              setSavedWorkoutsRaw(prev => p.length >= prev.length ? p : prev);
-              try { localStorage.setItem("ml_saved_workouts", JSON.stringify(p)); } catch {}
-            }
-          }
-          if (r.key === "assigned_workouts") {
-            const p = JSON.parse(r.value) || {};
-            if (Object.keys(p).length > 0) setAssignedWorkoutsState(p);
-          }
-        } catch {}
-      });
-    });
-  }, []);
 
   const [assignedWorkouts, setAssignedWorkoutsState] = useState(() => {
     try { return JSON.parse(localStorage.getItem("ml_assigned_workouts") || "{}"); } catch { return {}; }
   });
-
+  const _awRef = useRef(assignedWorkouts);
   const setAssignedWorkouts = (val) => {
-    const next = typeof val === "function" ? val(assignedWorkouts) : val;
+    const next = typeof val === "function" ? val(_awRef.current) : val;
+    _awRef.current = next;
     setAssignedWorkoutsState(next);
     try { localStorage.setItem("ml_assigned_workouts", JSON.stringify(next)); } catch {}
     sbFetch("app_settings", "POST", [{ key: "assigned_workouts", value: JSON.stringify(next) }], { Prefer: "resolution=merge-duplicates,return=minimal" });
   };
-  useEffect(() => {
-    try { localStorage.setItem("ml_hidden_blocks", JSON.stringify(hiddenBlocks)); } catch {}
-  }, [hiddenBlocks]);
-  useEffect(() => {
-    try { localStorage.setItem("ml_blu_faq", JSON.stringify(bluFAQ)); } catch {}
-  }, [bluFAQ]);
 
-  const [dataReady, setDataReady] = useState(false);
-
-  // Load on mount only if a JWT already exists (returning user)
-  useEffect(() => {
-    (async () => {
-      if (auth.token) {
-        let c = await store.get("gym_clients");
-        let s = await store.get("gym_sessions");
-        if (c && c.length > 0) setClients(c);
-        if (s && s.length > 0) setSessions(s);
-      }
-      setLoaded(true);
-      setDataReady(true);
-    })();
-  }, []);
-
-  // Reload after login — token is already set before this is called, so fetch immediately
+  // Load everything after login — the token is already stored by LoginScreen
   const handleLogin = async (userData) => {
     setUser(userData);
     setDataReady(false);
+    const isTrainer = userData.role === "trainer";
     try {
+      // Clients only need their own row; the trainer needs everyone
       const [c, s] = await Promise.all([
-        store.get("gym_clients"),
-        store.get("gym_sessions")
+        isTrainer ? store.get("gym_clients") : sbFetch(`clients?select=*&id=eq.${encodeURIComponent(userData.id)}`),
+        store.get("gym_sessions"),
       ]);
-      if (c && c.length > 0) {
-        setClients(c);
-      }
+      if (c && c.length > 0) setClients(c);
       if (s && s.length > 0) setSessions(s);
-      try {
-        const rows = await sbFetch("app_settings?key=in.(saved_workouts,assigned_workouts)");
-        console.log("[Login] settings rows:", rows);
-        if (rows) rows.forEach(r => {
-          try {
-            if (r.key === "saved_workouts") {
-              const p = JSON.parse(r.value) || [];
-              console.log("[Login] loaded", p.length, "saved workouts from Supabase");
-              setSavedWorkoutsRaw(prev => p.length >= prev.length ? p : prev);
-            }
-            if (r.key === "assigned_workouts") {
-              const p = JSON.parse(r.value) || {};
-              console.log("[Login] loaded assigned workouts for", Object.keys(p).length, "clients");
-              if (Object.keys(p).length > 0) setAssignedWorkoutsState(p);
-            }
-          } catch(e) { console.error("[Login] parse error", e); }
-        });
-      } catch(e) { console.error("[Login] workout fetch error", e); }
+
+      const settings = await loadSettings(["saved_workouts", "assigned_workouts", "blu_faq"]);
+      if (Array.isArray(settings.saved_workouts) && settings.saved_workouts.length > 0) {
+        const p = settings.saved_workouts;
+        setSavedWorkoutsRaw(prev => { const keep = p.length >= prev.length ? p : prev; _swRef.current = keep; return keep; });
+      }
+      if (settings.assigned_workouts && typeof settings.assigned_workouts === "object" && Object.keys(settings.assigned_workouts).length > 0) {
+        _awRef.current = settings.assigned_workouts;
+        setAssignedWorkoutsState(settings.assigned_workouts);
+      }
+      if (Array.isArray(settings.blu_faq)) {
+        hydrateBluFAQ(settings.blu_faq);
+      } else if (isTrainer && !isEmptySetting(bluFAQ)) {
+        // First run after this update: FAQ only existed on this device — publish it for clients
+        setBluFAQ(bluFAQ);
+      }
     } catch(e) { console.error("[Login] data fetch error", e); }
     setDataReady(true);
   };
 
+  const logout = () => { auth.clear(); setUser(null); setPreviewClient(null); setClients([]); setSessions([]); };
 
   const saveClients = async (updated, changedRow=null) => {
     setClients(updated);
@@ -1337,7 +1106,17 @@ export default function App() {
     // No bulk save for sessions — always pass changedRow to avoid overwriting Supabase with stale state
   };
 
-  if (!loaded || !dataReady) return (
+  // Remove a client: take them out of every session, then delete their record
+  const deleteClient = async (id) => {
+    const strip = (s) => ({ ...s, clientIds: s.clientIds.filter(cid => cid !== id), exceptions: (s.exceptions || []).filter(cid => cid !== id) });
+    const affected = sessions.filter(s => s.clientIds.includes(id) || (s.exceptions || []).includes(id));
+    for (const s of affected) await store.upsertOne("gym_sessions", strip(s));
+    setSessions(prev => prev.map(s => (s.clientIds.includes(id) || (s.exceptions || []).includes(id)) ? strip(s) : s));
+    await store.remove("gym_clients", id);
+    setClients(prev => prev.filter(c => c.id !== id));
+  };
+
+  if (!dataReady) return (
     <>
       <GlobalStyle />
       <div className="login-wrap">
@@ -1352,7 +1131,7 @@ export default function App() {
   if (!user) return (
     <>
       <GlobalStyle />
-      <LoginScreen clients={clients} onLogin={handleLogin} saveClients={saveClients} />
+      <LoginScreen onLogin={handleLogin} />
     </>
   );
 
@@ -1360,7 +1139,7 @@ export default function App() {
     <>
       <GlobalStyle />
       {user.role === "trainer" && !previewClient
-        ? <TrainerApp user={user} clients={clients} sessions={sessions} setSessions={setSessions} saveClients={saveClients} saveSessions={saveSessions} onLogout={() => { auth.clear(); setUser(null); }} onPreviewClient={setPreviewClient} hiddenBlocks={hiddenBlocks} setHiddenBlocks={setHiddenBlocks} bluFAQ={bluFAQ} setBluFAQ={setBluFAQ} savedWorkouts={savedWorkouts} setSavedWorkouts={setSavedWorkouts} assignedWorkouts={assignedWorkouts} setAssignedWorkouts={setAssignedWorkouts} />
+        ? <TrainerApp user={user} clients={clients} sessions={sessions} setSessions={setSessions} saveClients={saveClients} saveSessions={saveSessions} deleteClient={deleteClient} onLogout={logout} onPreviewClient={setPreviewClient} bluFAQ={bluFAQ} setBluFAQ={setBluFAQ} savedWorkouts={savedWorkouts} setSavedWorkouts={setSavedWorkouts} assignedWorkouts={assignedWorkouts} setAssignedWorkouts={setAssignedWorkouts} />
         : user.role === "trainer" && previewClient
         ? (
           <>
@@ -1377,18 +1156,18 @@ export default function App() {
               }}>&laquo; Back to Trainer View</button>
             </div>
             <div style={{marginTop:40}}>
-              <ClientApp user={{role:"client",...previewClient}} clients={clients} sessions={sessions} saveClients={saveClients} onLogout={()=>setPreviewClient(null)} bluFAQ={bluFAQ} assignedWorkouts={assignedWorkouts} />
+              <ClientApp user={{role:"client",...previewClient}} clients={clients} sessions={sessions} onLogout={()=>setPreviewClient(null)} bluFAQ={bluFAQ} assignedWorkouts={assignedWorkouts} />
             </div>
           </>
           )
-        : <ClientApp user={user} clients={clients} sessions={sessions} saveClients={saveClients} onLogout={() => { auth.clear(); setUser(null); }} bluFAQ={bluFAQ} assignedWorkouts={assignedWorkouts} />
+        : <ClientApp user={user} clients={clients} sessions={sessions} onLogout={logout} bluFAQ={bluFAQ} assignedWorkouts={assignedWorkouts} />
       }
     </>
   );
 }
 
 // ─── Login ────────────────────────────────────────────────────────────────────
-function LoginScreen({ clients, onLogin, saveClients }) {
+function LoginScreen({ onLogin }) {
   const [email, setEmail] = useState("");
   const [pass, setPass] = useState("");
   const [err, setErr] = useState("");
@@ -1437,7 +1216,7 @@ function LoginScreen({ clients, onLogin, saveClients }) {
 }
 
 // ─── Trainer App ──────────────────────────────────────────────────────────────
-function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSessions, onLogout, onPreviewClient, hiddenBlocks, setHiddenBlocks, bluFAQ, setBluFAQ, savedWorkouts, setSavedWorkouts, assignedWorkouts, setAssignedWorkouts }) {
+function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSessions, deleteClient, onLogout, onPreviewClient, bluFAQ, setBluFAQ, savedWorkouts, setSavedWorkouts, assignedWorkouts, setAssignedWorkouts }) {
   const [tab, setTab] = useState("schedule");
   const [weekPlans, setWeekPlans] = useState(Array.from({length:NUM_WEEKS}, ()=>[]));
   const [library, setLibrary] = useState(ALL_EXERCISES_DEFAULT);
@@ -1446,25 +1225,41 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
   const autoWeekIdx = ((Math.floor((_now - epochMonday) / (1000*60*60*24*7))) % NUM_WEEKS + NUM_WEEKS) % NUM_WEEKS;
   const [currentWeekIdx, setCurrentWeekIdx] = useState(autoWeekIdx);
   const [reminder, setReminder] = useState(null);
-  const [recurringReminders, setRecurringReminders] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ml_recurring_reminders") || "[]"); } catch { return []; }
-  });
 
-  // Check recurring reminders every minute
+  // Trainer settings that used to live on one device only — now synced through Supabase
+  const [recurringReminders, setRecurringReminders, hydrateReminders, remindersRef] = useSyncedSetting("recurring_reminders", "ml_recurring_reminders", []);
+  const [hiddenBlocks, setHiddenBlocks, hydrateHiddenBlocks, hiddenRef] = useSyncedSetting("hidden_blocks", "ml_hidden_blocks", {});
+  const [agentInstructions, setAgentInstructions, hydrateInstructions, instructionsRef] = useSyncedSetting("agent_instructions", "ml_agent_instructions", "");
+  useEffect(() => {
+    loadSettings(["recurring_reminders", "hidden_blocks", "agent_instructions"]).then(remote => {
+      const sync = (key, ref, hydrate, set) => {
+        if (remote[key] !== undefined && !isEmptySetting(remote[key])) hydrate(remote[key]);
+        else if (!isEmptySetting(ref.current)) set(ref.current); // first run: publish this device's copy
+      };
+      sync("recurring_reminders", remindersRef, hydrateReminders, setRecurringReminders);
+      sync("hidden_blocks", hiddenRef, hydrateHiddenBlocks, setHiddenBlocks);
+      sync("agent_instructions", instructionsRef, hydrateInstructions, setAgentInstructions);
+    });
+  }, []);
+
+  // Check recurring reminders (every 20s so a minute is never skipped; each fires once per day)
+  const firedRef = useRef({});
   useEffect(() => {
     const check = () => {
       const now = new Date();
       const dayNames = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"];
       const todayName = dayNames[now.getDay()];
       const currentTime = `${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}`;
-      recurringReminders.forEach(r => {
+      (recurringReminders || []).forEach(r => {
         const dayMatch = r.frequency === "daily" || (r.frequency === "weekly" && r.day === todayName) || (r.frequency === "weekdays" && now.getDay() >= 1 && now.getDay() <= 5);
-        if (dayMatch && r.time === currentTime) {
+        const fireKey = `${r.id}:${todayISO()}`;
+        if (dayMatch && r.time === currentTime && !firedRef.current[fireKey]) {
+          firedRef.current[fireKey] = true;
           setReminder(r.message);
         }
       });
     };
-    const interval = setInterval(check, 60000);
+    const interval = setInterval(check, 20000);
     return () => clearInterval(interval);
   }, [recurringReminders]);
   useEffect(() => {
@@ -1495,9 +1290,14 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
       if (rows && rows.length > 0) setScheduleNotes(rows[0].value || "");
     });
   }, []);
+  // Save notes once typing pauses, instead of on every keystroke
+  const notesTimer = useRef(null);
   const saveScheduleNotes = (val) => {
     setScheduleNotes(val);
-    sbFetch("app_settings", "POST", [{ key: "schedule_notes", value: val }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+    clearTimeout(notesTimer.current);
+    notesTimer.current = setTimeout(() => {
+      sbFetch("app_settings", "POST", [{ key: "schedule_notes", value: val }], { Prefer: "resolution=merge-duplicates,return=minimal" });
+    }, 800);
   };
 
 
@@ -1516,8 +1316,8 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
     <div className="app-shell">
       <Sidebar user={user} nav={nav} tab={tab} setTab={setTab} onLogout={onLogout} role="TRAINER" />
       <div className="main-content" style={{overflowY:"auto"}}>
-        <div style={{display:tab==="schedule"?"":"none"}}><TrainerSchedule clients={clients} sessions={sessions} saveSessions={saveSessions} waitlist={waitlist} saveWaitlist={saveWaitlist} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} /></div>
-        <div style={{display:tab==="clients"?"":"none"}}><TrainerClients clients={clients} sessions={sessions} saveClients={saveClients} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} deleteClient={async (id)=>{ const affectedSessions = sessions.filter(s=>s.clientIds.includes(id)); const updatedSessions = sessions.map(s=>s.clientIds.includes(id)?{...s,clientIds:s.clientIds.filter(cid=>cid!==id)}:s); for (const s of affectedSessions) { const updated = {...s, clientIds: s.clientIds.filter(cid=>cid!==id)}; await store.upsertOne("gym_sessions", updated); } setSessions(updatedSessions); setClients(clients.filter(c=>c.id!==id)); await store.remove("gym_clients", id); }} onPreviewClient={onPreviewClient} /></div>
+        <div style={{display:tab==="schedule"?"":"none"}}><TrainerSchedule clients={clients} sessions={sessions} setSessions={setSessions} saveSessions={saveSessions} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} /></div>
+        <div style={{display:tab==="clients"?"":"none"}}><TrainerClients clients={clients} sessions={sessions} saveClients={saveClients} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} deleteClient={deleteClient} onPreviewClient={onPreviewClient} /></div>
         <div style={{display:tab==="availability"?"":"none"}}><TrainerAvailability clients={clients} sessions={sessions} saveSessions={saveSessions} saveClients={saveClients} hiddenBlocks={hiddenBlocks} setHiddenBlocks={setHiddenBlocks} waitlist={waitlist} saveWaitlist={saveWaitlist} /></div>
         <div style={{display:tab==="progress"?"":"none"}}><TrainerProgress clients={clients} sessions={sessions} weekPlans={weekPlans} currentWeekIdx={currentWeekIdx} library={library} /></div>
         <div style={{display:tab==="exercises"?"":"none"}}><TrainerExercises weekPlans={weekPlans} setWeekPlans={setWeekPlans} currentWeekIdx={currentWeekIdx} setCurrentWeekIdx={setCurrentWeekIdx} autoWeekIdx={autoWeekIdx} library={library} setLibrary={setLibrary} /></div>
@@ -1525,7 +1325,7 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
         <div style={{display:tab==="blufaq"?"":"none"}}><TrainerBluFAQ bluFAQ={bluFAQ} setBluFAQ={setBluFAQ} /></div>
         <div style={{display:tab==="workoutgen"?"":"none"}}><WorkoutGenerator library={library} clients={clients} savedWorkouts={savedWorkouts} setSavedWorkouts={setSavedWorkouts} /></div>
       </div>
-      <AIAgent clients={clients} sessions={sessions} setSessions={setSessions} library={library} onReminder={setReminder} recurringReminders={recurringReminders} setRecurringReminders={setRecurringReminders} savedWorkouts={savedWorkouts} assignedWorkouts={assignedWorkouts} setAssignedWorkouts={setAssignedWorkouts} />
+      <AIAgent clients={clients} sessions={sessions} setSessions={setSessions} library={library} onReminder={setReminder} recurringReminders={recurringReminders} setRecurringReminders={setRecurringReminders} customInstructions={agentInstructions} setCustomInstructions={setAgentInstructions} savedWorkouts={savedWorkouts} assignedWorkouts={assignedWorkouts} setAssignedWorkouts={setAssignedWorkouts} />
       {reminder && (
         <div onClick={()=>setReminder(null)} style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.6)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:2000}}>
           <div onClick={e=>e.stopPropagation()} style={{background:"var(--panel)",border:"2px solid var(--accent)",borderRadius:16,padding:"32px 36px",maxWidth:420,width:"90%",textAlign:"center",boxShadow:"0 8px 60px rgba(62,201,201,0.3)",position:"relative"}}>
@@ -1604,7 +1404,7 @@ function ClientSearchInput({ clients, excludeIds, onSelect, date, time, isAvaila
 }
 
 
-function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitlist, scheduleNotes, saveScheduleNotes }) {
+function TrainerSchedule({ clients, sessions, setSessions, saveSessions, scheduleNotes, saveScheduleNotes }) {
   const today = new Date();
   const [viewYear, setViewYear] = useState(today.getFullYear());
   const [viewMonth, setViewMonth] = useState(today.getMonth());
@@ -1612,7 +1412,6 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
   const [modal, setModal] = useState(null);
   const [form, setForm] = useState({ date:"", time:"7:00 AM", clientIds:[], notes:"" });
   const [availabilities, setAvailabilities] = useState([]);
-  const [showAvailOnly, setShowAvailOnly] = useState(false);
   const [selectedSessions, setSelectedSessions] = useState([]);
   const toggleSessionSelect = (id) => setSelectedSessions(prev => prev.includes(id) ? prev.filter(x=>x!==id) : [...prev, id]);
 
@@ -1622,12 +1421,12 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
 
   const DAY_ABBREVS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
 
+  // Clients submit slots as "YYYY-MM-DD 7:00 AM" (older submissions used "Mon 7:00 AM")
   const isAvailable = (clientId, date, time) => {
-    const avail = availabilities.find(a => a.clientId === clientId);
-    if (!avail) return false;
-    const d = new Date(date + "T12:00:00");
-    const dayName = DAY_ABBREVS[d.getDay()];
-    return avail.slots.some(slot => slot === dayName + " " + time);
+    if (!date) return false;
+    const dayName = DAY_ABBREVS[new Date(date + "T12:00:00").getDay()];
+    return availabilities.some(a => a.clientId === clientId &&
+      parseSlots(a.slots).some(slot => slot === `${date} ${time}` || slot === `${dayName} ${time}`));
   };
 
   const MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -1701,6 +1500,8 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
   };
 
   const del = async () => {
+    if (!window.confirm(`Delete the ${modal.time} session on ${modal.date}?`)) return;
+    await store.remove("gym_sessions", modal.id);
     await saveSessions(sessions.filter(s=>s.id!==modal.id));
     setModal(null);
   };
@@ -1729,7 +1530,8 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
     d.setDate(d.getDate() + daysUntilMon);
 
     const newSessions = [];
-    for (let i = 0; i < MAX_GROUP_SIZE; i++) {
+    const exists = (dateStr, time) => sessions.some(s => s.date === dateStr && s.time === time);
+    for (let i = 0; i < 7; i++) {
       const cur = new Date(d);
       cur.setDate(d.getDate() + i);
       const weekday = cur.getDay(); // 0=Sun,1=Mon...6=Sat
@@ -1739,21 +1541,21 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
       if (weekday >= 1 && weekday <= 5) {
         ["7:00 AM","8:00 AM","9:00 AM","10:00 AM"].forEach(time => {
           const id = `s_${dateStr}_${time.replace(":00","").replace(" ","_")}`;
-          if (!sessions.find(s=>s.id===id)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
+          if (!exists(dateStr, time)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
         });
       }
       // Mon-Thu evening: 5,6,7 PM
       if (weekday >= 1 && weekday <= 4) {
         ["5:00 PM","6:00 PM","7:00 PM"].forEach(time => {
           const id = `s_${dateStr}_${time.replace(":00","").replace(" ","_")}`;
-          if (!sessions.find(s=>s.id===id)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
+          if (!exists(dateStr, time)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
         });
       }
       // Saturday: 8,9,10 AM, 12 PM
       if (weekday === 6) {
         ["8:00 AM","9:00 AM","10:00 AM","11:00 AM"].forEach(time => {
           const id = `s_${dateStr}_${time.replace(":00","").replace(" ","_")}`;
-          if (!sessions.find(s=>s.id===id)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
+          if (!exists(dateStr, time)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
         });
       }
     }
@@ -1773,11 +1575,12 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
     setTimeout(() => setGenFeedback(""), 3000);
   };
 
+  // Generates the standard weekly slots for the next 12 months (works across New Year)
   const generateFullYear = async () => {
     setGenerating(true);
-    setGenFeedback("Generating full year...");
+    setGenFeedback("Generating next 12 months...");
     const today = new Date(); today.setHours(0,0,0,0);
-    const yearEnd = new Date(today.getFullYear(), 11, 31);
+    const yearEnd = new Date(today); yearEnd.setFullYear(yearEnd.getFullYear() + 1);
     const newSessions = [];
     const cur = new Date(today);
     // Start from next Monday
@@ -1794,30 +1597,27 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
       if (weekday === 6) times.push(...["8:00 AM","9:00 AM","10:00 AM","11:00 AM"]);
       times.forEach(time => {
         const id = `s_${dateStr}_${time.replace(":00","").replace(" ","_")}`;
-        if (!sessions.find(s=>s.id===id)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
+        if (!sessions.some(s => s.date === dateStr && s.time === time)) newSessions.push({id, date:dateStr, time, clientIds:[], notes:""});
       });
       cur.setDate(cur.getDate() + 1);
     }
 
     if (newSessions.length === 0) {
-      setGenFeedback("Year already fully scheduled!");
+      setGenFeedback("The next 12 months are already scheduled!");
     } else {
       // Save in batches to avoid timeout
       const batchSize = 50;
       for (let i = 0; i < newSessions.length; i += batchSize) {
         const batch = newSessions.slice(i, i + batchSize);
-        await sbFetch("sessions", "POST", batch, { Prefer: "resolution=merge-duplicates,return=minimal" });
+        await sbFetch("sessions", "POST", batch.map(serializeSession), { Prefer: "resolution=merge-duplicates,return=minimal" });
       }
       const allSessions = [...sessions, ...newSessions];
       setSessions(allSessions);
-      setGenFeedback(`✓ Added ${newSessions.length} sessions through Dec 31`);
+      setGenFeedback(`✓ Added ${newSessions.length} sessions through ${yearEnd.toLocaleDateString("en-CA",{month:"short",day:"numeric",year:"numeric"})}`);
     }
     setGenerating(false);
     setTimeout(() => setGenFeedback(""), 5000);
   };
-
-  const totalSessions = sessions.length;
-  const totalClients = sessions.reduce((a,s)=>a+s.clientIds.length,0);
 
   // ── View helpers ──
   const getWeekStart = (d) => {
@@ -1856,7 +1656,7 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
   };
 
   const SessionCard = ({s, onClick}) => {
-    const names = s.clientIds.map(id => { const c = clients.find(x=>x.id===id); return c ? c.name.split(" ")[0] : "Deleted Client"; });
+    const names = s.clientIds.map(id => { const c = clients.find(x=>x.id===id); return c ? shortName(c, clients) : "Deleted Client"; });
     return (
       <div className="session-card" style={{cursor:"pointer"}} onClick={onClick}>
         <div className="session-time bebas">{s.time}</div>
@@ -1900,7 +1700,6 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
             {weekDays.map((d,i) => {
               const daySessions = sessionsForDate(d);
               const tod = isToday(d);
-              const sel = isSelected(d);
               return (
                 <div key={i} style={{borderRight:"1px solid var(--border)",minHeight:400}}>
                   <div style={{
@@ -1918,7 +1717,7 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
                   </div>
                   <div style={{padding:"6px 4px",display:"flex",flexDirection:"column",gap:4}}>
                     {daySessions.map(s => {
-                      const names = s.clientIds.map(id => { const c = clients.find(x=>x.id===id); return c ? c.name.split(" ")[0] : "Deleted"; }).filter(Boolean);
+                      const names = s.clientIds.map(id => { const c = clients.find(x=>x.id===id); return c ? shortName(c, clients) : "Deleted"; }).filter(Boolean);
                       return (
                         <div key={s.id} onClick={()=>openEdit(s)} style={{
                           padding:"6px 8px",borderRadius:2,cursor:"pointer",
@@ -2050,7 +1849,7 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
               {generating ? "Generating..." : "＋ Next Week"}
             </button>
             <button className="btn-secondary" style={{width:"auto",padding:"8px 18px",fontSize:13}} onClick={generateFullYear} disabled={generating}>
-              📅 Full Year
+              📅 Next 12 Months
             </button>
           </div>
         </div>
@@ -2211,7 +2010,7 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
                           color: c ? "var(--black)" : "#fff"
                         }}>
                           <span style={{marginRight:2}}>{avail?"●":""}</span>
-                          {c ? c.name.split(" ")[0] : "Deleted Client"}
+                          {c ? shortName(c, clients) : "Deleted Client"}
                           <span style={{cursor:"pointer",fontWeight:700,marginLeft:2}} onClick={()=>toggleClient(id)}>✕</span>
                         </div>
                       );
@@ -2253,7 +2052,7 @@ function TrainerSchedule({ clients, sessions, saveSessions, waitlist, saveWaitli
                           border: `1px solid ${isFree ? "#f472b6" : "var(--border)"}`,
                           color: isFree ? "#f472b6" : "var(--muted)",
                         }}>
-                          {isFree ? "🎁" : "○"} {c.name.split(" ")[0]}
+                          {isFree ? "🎁" : "○"} {shortName(c, clients)}
                         </div>
                       );
                     })}
@@ -2297,13 +2096,6 @@ function TrainerClients({ clients, sessions, saveClients, deleteClient, onPrevie
   const openAdd = () => { const f = { name:"", sessionsTotal:0, sessions_baseline:0, active:true }; setForm(f); setSavedClientForm(f); setNewCredentials(null); setModal("add"); };
   const openEdit = (c) => { setForm({...c}); setSavedClientForm({...c}); setNewCredentials(null); setModal(c); setRenewMode(false); setRenewSize(c.sessionsTotal||0); };
 
-  const hashPassword = async (password) => {
-    const msgBuffer = new TextEncoder().encode(password);
-    const hashBuffer = await crypto.subtle.digest("SHA-256", msgBuffer);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
-  };
-
   const save = async () => {
     if (modal === "add") {
       if (!form.name.trim()) return alert("Please enter a name.");
@@ -2312,9 +2104,8 @@ function TrainerClients({ clients, sessions, saveClients, deleteClient, onPrevie
         return !isNaN(num) && num > max ? num : max;
       }, 0);
       const newId = "c" + (maxId + 1);
-      const slug = form.name.split(" ")[0].split("/")[0].replace(/[^a-zA-Z]/g,"");
       const email = newId + ".mlfit@gmail.com";
-      const plainPassword = slug.charAt(0).toUpperCase() + slug.slice(1).toLowerCase() + (maxId+1) + "ML";
+      const plainPassword = generatePassword();
       const hashed = await hashPassword(plainPassword);
       const newClient = { ...form, id: newId, email, password: hashed };
       await saveClients([...clients, newClient], newClient);
@@ -2331,9 +2122,8 @@ function TrainerClients({ clients, sessions, saveClients, deleteClient, onPrevie
 
   const resetPassword = async () => {
     if (!modal || modal === "add") return;
-    const slug = modal.name.split(" ")[0].split("/")[0].replace(/[^a-zA-Z]/g,"");
-    const num = modal.id.replace("c","");
-    const newPlain = slug.charAt(0).toUpperCase() + slug.slice(1).toLowerCase() + num + "ML!";
+    if (!window.confirm(`Give ${modal.name} a new password? Their old password will stop working.`)) return;
+    const newPlain = generatePassword();
     const hashed = await hashPassword(newPlain);
     const updatedClient = {...modal, password: hashed};
     await saveClients(clients.map(c => c.id === modal.id ? updatedClient : c), updatedClient);
@@ -2346,10 +2136,7 @@ function TrainerClients({ clients, sessions, saveClients, deleteClient, onPrevie
     const clientId = modal.id;
     setModal(null);
     await deleteClient(clientId);
-    await store.remove("gym_clients", clientId);
   };
-
-  const clientSessions = (id) => sessions.filter(s=>s.clientIds.includes(id)).length;
 
   return (
     <>
@@ -2547,8 +2334,6 @@ function TrainerClients({ clients, sessions, saveClients, deleteClient, onPrevie
 
         // The number assigned to the first afterSnapshot session continues from baseline
         // e.g. baseline=7 → afterSnapshot sessions are #8, #9, #10...
-        const packageSize = total || 10;
-
         const SessionRow = ({ s, withinPkg, packageSize, globalNum, isLegacy, clientId }) => {
           const isPast  = s.date <= todayStr;
           const isToday = s.date === todayStr;
@@ -2822,7 +2607,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
   const [avails, setAvails] = useState([]);
   const [selectedClient, setSelectedClient] = useState(null);
   const [assignFeedback, setAssignFeedback] = useState("");
-  const [expandedSession, setExpandedSession] = useState(null);
   const [trainerWeekOffset, setTrainerWeekOffset] = useState(0); // 0=current week, 1=next, etc.
   const [draggedClient, setDraggedClient] = useState(null); // {clientId, fromSessionId}
   const [dragOverSession, setDragOverSession] = useState(null);
@@ -2867,7 +2651,7 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
       if (a && Array.isArray(a)) {
         setAvails(a.map(r => ({
           ...r,
-          slots: Array.isArray(r.slots) ? r.slots : (typeof r.slots === "string" ? JSON.parse(r.slots) : [])
+          slots: parseSlots(r.slots)
         })));
       }
     });
@@ -2878,7 +2662,7 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
       if (a && Array.isArray(a)) {
         setAvails(a.map(r => ({
           ...r,
-          slots: Array.isArray(r.slots) ? r.slots : (typeof r.slots === "string" ? JSON.parse(r.slots) : [])
+          slots: parseSlots(r.slots)
         })));
       }
     });
@@ -2889,32 +2673,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
     const weekMatch = avails.find(a => a.clientId===clientId && a.weekKey===currentWeekKey);
     if (weekMatch) return weekMatch;
     return null;
-  };
-
-  // Parse "YYYY-MM-DD HH:MM AM/PM" slot -> find matching session
-  const sessionsForSlot = (slotStr) => {
-    const parts = slotStr.split(" ");
-    const dateStr = parts[0];
-    const time = parts.slice(1).join(" ");
-    // New format: date-based
-    if (dateStr.includes("-")) {
-      return sessions.filter(s => s.date === dateStr && s.time === time);
-    }
-    // Legacy format: day-based fallback
-    const DAY_ABBREVS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
-    const now = new Date(); now.setHours(0,0,0,0);
-    const weekEnd = new Date(now); weekEnd.setDate(now.getDate() + 14);
-    return sessions.filter(s => {
-      if (!s.date) return false;
-      const d = new Date(s.date + "T12:00:00");
-      return DAY_ABBREVS[d.getDay()] === dateStr && s.time === time && d >= now && d <= weekEnd;
-    }).sort((a,b) => a.date < b.date ? -1 : 1);
-  };
-
-  const isAssigned = (sessionId) => {
-    if (!selectedClient) return false;
-    const s = sessions.find(x=>x.id===sessionId);
-    return s && s.clientIds.includes(selectedClient.id);
   };
 
   const toggleAssign = async (session) => {
@@ -2933,23 +2691,13 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
     }
     const changedSession = updated.find(s=>s.id===session.id);
     await saveSessions(updated, changedSession);
-    logMove(alreadyIn ? "Removed" : "Added", selectedClient.name.split(" ")[0], `${alreadyIn?"from":"to"} ${session.date} ${session.time}`);
+    logMove(alreadyIn ? "Removed" : "Added", shortName(selectedClient, clients), `${alreadyIn?"from":"to"} ${session.date} ${session.time}`);
     setAssignFeedback(alreadyIn ? "" : session.date + " " + session.time);
     setTimeout(() => setAssignFeedback(""), 2000);
   };
 
   const avail = selectedClient ? clientAvail(selectedClient.id) : null;
   const slots = avail ? avail.slots : [];
-
-  // Group slots by day
-  const slotsByDay = {};
-  slots.forEach(slot => {
-    const day = slot.split(" ")[0];
-    if (!slotsByDay[day]) slotsByDay[day] = [];
-    slotsByDay[day].push(slot);
-  });
-  const dayOrder = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
-  const sortedDays = Object.keys(slotsByDay).sort((a,b) => dayOrder.indexOf(a)-dayOrder.indexOf(b));
 
   return (
     <>
@@ -3206,7 +2954,6 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                   <td onClick={e=>e.stopPropagation()}>
                     {(() => {
                       const sunday = new Date(currentMonday); sunday.setDate(currentMonday.getDate() + 6);
-                      const dkFn = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
                       const inWeek = s => { if (!s.date) return false; const sd = new Date(s.date+"T12:00:00"); return sd >= currentMonday && sd <= sunday; };
                       const bookedSessions = sessions.filter(s => inWeek(s) && s.clientIds.includes(c.id));
                       const booked = bookedSessions.length > 0;
@@ -3346,8 +3093,8 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                                   sess.id===s.id ? {...sess, clientIds: sess.clientIds.filter(id=>id!==selectedClient.id)} : sess
                                 );
                                 saveSessions(updated, updated.find(x=>x.id===s.id));
-                                logMove("→ Waitlist", selectedClient.name.split(" ")[0], `from ${s.date} ${s.time}`);
-                                saveWaitlist([...waitlist, {clientId: selectedClient.id, name: selectedClient.name.split(" ")[0]}]);
+                                logMove("→ Waitlist", shortName(selectedClient, clients), `from ${s.date} ${s.time}`);
+                                saveWaitlist([...waitlist, {clientId: selectedClient.id, name: shortName(selectedClient, clients)}]);
                               }}
                               style={{
                                 width:20,height:20,borderRadius:"50%",display:"flex",alignItems:"center",
@@ -3394,7 +3141,7 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
 
                     if (isHidden) return (
                       <div key={s.id}
-                        onClick={()=>setHiddenBlocks(prev=>{ const n={...prev}; delete n[s.id]; try{localStorage.setItem("ml_hidden_blocks",JSON.stringify(n));}catch{} return n; })}
+                        onClick={()=>setHiddenBlocks(prev=>{ const n={...prev}; delete n[s.id]; return n; })}
                         title="Click to restore"
                         style={{
                           height:94,boxSizing:"border-box",borderRadius:2,
@@ -3419,7 +3166,7 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                             );
                             saveSessions(updated, updated.find(x=>x.id===s.id));
                             const wlClient = clients.find(c=>c.id===selectedWaitlistClient);
-                            if (wlClient) logMove("Booked", wlClient.name.split(" ")[0], `from waitlist to ${s.date} ${s.time}`);
+                            if (wlClient) logMove("Booked", shortName(wlClient, clients), `from waitlist to ${s.date} ${s.time}`);
                             saveWaitlist(waitlist.filter(w=>w.clientId!==selectedWaitlistClient));
                             setSelectedWaitlistClient(null);
                             return;
@@ -3433,6 +3180,7 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                           setDragOverSession(null);
                           if (!draggedClient || draggedClient.fromSessionId === s.id) return;
                           if (s.clientIds.length >= MAX_GROUP_SIZE) return;
+                          if (s.clientIds.includes(draggedClient.clientId)) { setDraggedClient(null); return; } // already in that session
                           const updated = sessions.map(sess => {
                             if (sess.id === draggedClient.fromSessionId) return {...sess, clientIds: sess.clientIds.filter(id=>id!==draggedClient.clientId)};
                             if (sess.id === s.id) return {...sess, clientIds: [...sess.clientIds, draggedClient.clientId]};
@@ -3445,8 +3193,8 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                           const dragClient = clients.find(c=>c.id===draggedClient.clientId);
                           const fromSess = sessions.find(x=>x.id===draggedClient.fromSessionId);
                           if (dragClient) {
-                            if (fromSess) logMove("Moved", dragClient.name.split(" ")[0], `${fromSess.date} ${fromSess.time} → ${s.date} ${s.time}`);
-                            else logMove("Booked", dragClient.name.split(" ")[0], `to ${s.date} ${s.time}`);
+                            if (fromSess) logMove("Moved", shortName(dragClient, clients), `${fromSess.date} ${fromSess.time} → ${s.date} ${s.time}`);
+                            else logMove("Booked", shortName(dragClient, clients), `to ${s.date} ${s.time}`);
                           }
                           saveWaitlist(waitlist.filter(w=>w.clientId!==draggedClient.clientId));
                           setDraggedClient(null);
@@ -3462,7 +3210,7 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                         <div style={{position:"absolute",top:4,right:4}}>
                           <div
                             title="Hide this time block"
-                            onClick={(e)=>{ e.stopPropagation(); setHiddenBlocks(prev=>{ const n={...prev,[s.id]:true}; try{localStorage.setItem("ml_hidden_blocks",JSON.stringify(n));}catch{} return n; }); }}
+                            onClick={(e)=>{ e.stopPropagation(); setHiddenBlocks(prev=>({...prev,[s.id]:true})); }}
                             style={{width:16,height:16,borderRadius:"50%",background:"#ff4c6b30",color:"var(--red)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:700,cursor:"pointer",transition:"background 0.15s"}}
                             onMouseEnter={e=>e.currentTarget.style.background="#ff4c6b60"}
                             onMouseLeave={e=>e.currentTarget.style.background="#ff4c6b30"}
@@ -3473,7 +3221,7 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                           {Array.from({length:MAX_GROUP_SIZE}).map((_,i) => {
                             const cId = s.clientIds[i];
                             const cl = cId ? clients.find(x=>x.id===cId) : null;
-                            const name = cl ? cl.name.split(" ")[0] : null;
+                            const name = cl ? shortName(cl, clients) : null;
                             return name ? (
                               <div key={i} draggable
                                 onDragStart={e=>{ e.stopPropagation(); setDraggedClient({clientId:cId,fromSessionId:s.id}); }}
@@ -3555,8 +3303,8 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                     saveSessions(updated, updated.find(x=>x.id===draggedClient.fromSessionId));
                   }
                   const fromSess2 = sessions.find(x=>x.id===draggedClient.fromSessionId);
-                  if (fromSess2) logMove("→ Waitlist", cl.name.split(" ")[0], `from ${fromSess2.date} ${fromSess2.time}`);
-                  saveWaitlist([...waitlist, {clientId: draggedClient.clientId, name: cl.name.split(" ")[0]}]);
+                  if (fromSess2) logMove("→ Waitlist", shortName(cl, clients), `from ${fromSess2.date} ${fromSess2.time}`);
+                  saveWaitlist([...waitlist, {clientId: draggedClient.clientId, name: shortName(cl, clients)}]);
                   setDraggedClient(null);
                 }}
                 style={{
@@ -3591,14 +3339,14 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
                   {/* Add selected client to waitlist */}
                   {selectedClient && !waitlist.find(w=>w.clientId===selectedClient.id) && (
                     <div
-                      onClick={()=>saveWaitlist([...waitlist, {clientId:selectedClient.id, name:selectedClient.name.split(" ")[0]}])}
+                      onClick={()=>saveWaitlist([...waitlist, {clientId:selectedClient.id, name:shortName(selectedClient, clients)}])}
                       style={{display:"inline-flex",alignItems:"center",gap:5,padding:"4px 10px",borderRadius:20,
                         background:"#ffffff08",border:"1px dashed var(--border)",
                         fontSize:11,fontWeight:600,color:"var(--muted)",
                         cursor:"pointer",userSelect:"none",transition:"all 0.15s"}}
                       onMouseEnter={e=>{ e.currentTarget.style.borderColor="#f59e0b"; e.currentTarget.style.color="#f59e0b"; }}
                       onMouseLeave={e=>{ e.currentTarget.style.borderColor="var(--border)"; e.currentTarget.style.color="var(--muted)"; }}
-                    >+ {selectedClient.name.split(" ")[0]} → waitlist</div>
+                    >+ {shortName(selectedClient, clients)} → waitlist</div>
                   )}
                 </div>
               </div>
@@ -3725,8 +3473,6 @@ const ALL_EXERCISES_DEFAULT = {
   ]
 };
 
-const MUSCLE_GROUPS = ALL_EXERCISES_DEFAULT;
-
 function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library }) {
   const [openClients, setOpenClients] = useState([]); // array of client objects, max 7
   const [activeClientId, setActiveClientId] = useState(null); // which tab is active
@@ -3746,7 +3492,6 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
   const [sessionTime, setSessionTime] = useState("");
   const [historyData, setHistoryData] = useState({}); // keyed by clientId+exercise
   const [latestHistory, setLatestHistory] = useState({}); // keyed by clientId, value = {exercise: latestRow}
-  const [historyDrawer, setHistoryDrawer] = useState(null); // {exercise, clientId}
   const [expandedHistory, setExpandedHistory] = useState({}); // keyed by clientId:exercise
   const [checkedExercises, setCheckedExercises] = useState({});
 
@@ -3758,26 +3503,6 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
   const todayKey = (() => { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}-${String(n.getDate()).padStart(2,"0")}`; })();
   const checkKey = (exercise) => `${activeClientId}:${exercise}:${todayKey}`;
   const isChecked = (exercise) => !!checkedExercises[checkKey(exercise)];
-  const toggleCheck = async (exercise) => {
-    const alreadyChecked = isChecked(exercise);
-    setCheckedExercises(prev => ({ ...prev, [checkKey(exercise)]: !alreadyChecked }));
-    if (!alreadyChecked) {
-      // Log entry with whatever data exists, or just mark as done
-      const d = (progressData[clientKey] || {})[exercise] || {};
-      const entry = {
-        clientId: clientKey,
-        exercise,
-        sets: d.sets || "",
-        reps: d.reps || "",
-        weight: d.weight || "",
-        date: new Date().toLocaleDateString()
-      };
-      const histKey = clientKey + ":" + exercise;
-      setHistoryData(prev => ({ ...prev, [histKey]: [...(prev[histKey] || []), entry] }));
-      await sbFetch(`progress_history`, "POST", [entry], { Prefer: "return=minimal" });
-    }
-  };
-
   const selectedClient = openClients.find(c => c.id === activeClientId) || null;
 
   // Detect clients in current session — runs every minute via timer
@@ -3864,8 +3589,7 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
       setLatestHistory(prev => ({ ...prev, [clientKey]: latest }));
     });
     // Load today's checked exercises from history
-    const todayLocale = new Date().toLocaleDateString();
-    sbFetch(`progress_history?select=exercise&clientId=eq.${clientKey}&date=eq.${encodeURIComponent(todayLocale)}`).then(rows => {
+    sbFetch(`progress_history?select=exercise&clientId=eq.${clientKey}&date=eq.${todayISO()}`).then(rows => {
       if (!rows || !Array.isArray(rows)) return;
       const newChecked = {};
       rows.forEach(row => {
@@ -3896,70 +3620,37 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
   };
 
   const clientProgressData = progressData[clientKey] || {};
-  const clientCustomExercises = customExercises[clientKey] || {};
+
+  // One history entry per client + exercise + day: create it, or update today's if it exists
+  const upsertTodayHistory = async (exercise, vals) => {
+    const today = todayISO();
+    const entry = { clientId: clientKey, exercise, sets: vals.sets||"", reps: vals.reps||"", weight: vals.weight||"", date: today };
+    const histKey = clientKey + ":" + exercise;
+    const existing = (await sbFetch(`progress_history?clientId=eq.${clientKey}&exercise=eq.${encodeURIComponent(exercise)}&date=eq.${today}&limit=1`)) || [];
+    let row = entry;
+    if (existing.length === 0) {
+      const rows = await sbFetch(`progress_history`, "POST", [entry], { Prefer: "return=representation" });
+      if (rows && rows[0]) row = rows[0];
+      setHistoryData(prev => prev[histKey] ? { ...prev, [histKey]: [row, ...prev[histKey]] } : prev);
+    } else {
+      await sbFetch(`progress_history?id=eq.${existing[0].id}`, "PATCH", { sets: entry.sets, reps: entry.reps, weight: entry.weight });
+      row = { ...existing[0], ...entry };
+      setHistoryData(prev => prev[histKey] ? { ...prev, [histKey]: prev[histKey].map(r => r.id === row.id ? row : r) } : prev);
+    }
+    setLatestHistory(prev => ({ ...prev, [clientKey]: { ...(prev[clientKey]||{}), [exercise]: row } }));
+  };
 
   const saveExercise = async (exercise, field, value) => {
     setSaving(true);
     const existing = (progressData[clientKey] || {})[exercise] || { sets:"", reps:"", weight:"", notes:"" };
     const updated = { ...existing, [field]: value };
     setProgressData(prev => ({ ...prev, [clientKey]: { ...(prev[clientKey]||{}), [exercise]: updated } }));
-    // Always upsert current values to progress table
     await sbFetch(`progress?on_conflict=clientId,exercise`, "POST", [{
-      clientId: clientKey, exercise, ...updated, updatedAt: new Date().toLocaleDateString()
+      clientId: clientKey, exercise, sets: updated.sets||"", reps: updated.reps||"", weight: updated.weight||"", notes: updated.notes||"", updatedAt: todayISO()
     }], { Prefer: "resolution=merge-duplicates,return=minimal" });
-    // Auto-log to history when any value is entered
-    if (updated.sets || updated.reps || updated.weight) {
-      const today = new Date().toLocaleDateString();
-      const entry = { clientId: clientKey, exercise, sets: updated.sets||"", reps: updated.reps||"", weight: updated.weight||"", date: today };
-      const histKey = clientKey + ":" + exercise;
-      // Only auto-log once per day per exercise (check if today already logged)
-      const existing_history = (await sbFetch(`progress_history?clientId=eq.${clientKey}&exercise=eq.${encodeURIComponent(exercise)}&date=eq.${encodeURIComponent(today)}&limit=1`)) || [];
-      if (existing_history.length === 0) {
-        await sbFetch(`progress_history`, "POST", [entry], { Prefer: "return=representation" }).then(rows => {
-          if (rows && rows[0]) {
-            setHistoryData(prev => ({ ...prev, [histKey]: [rows[0], ...(prev[histKey]||[])] }));
-            setLatestHistory(prev => ({ ...prev, [clientKey]: { ...(prev[clientKey]||{}), [exercise]: rows[0] } }));
-          }
-        });
-      } else {
-        // Update existing entry for today
-        await sbFetch(`progress_history?clientId=eq.${clientKey}&exercise=eq.${encodeURIComponent(exercise)}&date=eq.${encodeURIComponent(today)}`, "PATCH", { sets: updated.sets||"", reps: updated.reps||"", weight: updated.weight||"" });
-        setLatestHistory(prev => ({
-          ...prev,
-          [clientKey]: { ...(prev[clientKey]||{}), [exercise]: {...(prev[clientKey]||{})[exercise], ...entry} }
-        }));
-      }
-    }
+    // Keep today's history entry in step with what was typed
+    if (updated.sets || updated.reps || updated.weight) await upsertTodayHistory(exercise, updated);
     setSaving(false);
-  };
-
-  const logHistory = async (exercise) => {
-    const d = (progressData[clientKey] || {})[exercise];
-    if (!d || (!d.sets && !d.reps && !d.weight)) return;
-    const entry = {
-      clientId: clientKey,
-      exercise,
-      sets: d.sets || "",
-      reps: d.reps || "",
-      weight: d.weight || "",
-      date: new Date().toLocaleDateString()
-    };
-    const histKey = clientKey + ":" + exercise;
-    setHistoryData(prev => ({
-      ...prev,
-      [histKey]: [...(prev[histKey] || []), entry]
-    }));
-    await sbFetch(`progress_history`, "POST", [entry], { Prefer: "return=minimal" });
-  };
-
-  const loadHistory = async (exercise) => {
-    const histKey = clientKey + ":" + exercise;
-    if (historyData[histKey]) { setHistoryDrawer({ exercise, clientId: clientKey }); return; }
-    const rows = await sbFetch(`progress_history?select=*&clientId=eq.${clientKey}&exercise=eq.${encodeURIComponent(exercise)}&order=id.desc`);
-    if (rows && Array.isArray(rows)) {
-      setHistoryData(prev => ({ ...prev, [histKey]: rows }));
-    }
-    setHistoryDrawer({ exercise, clientId: clientKey });
   };
 
   const handleCellClick = (exercise, field, currentVal) => {
@@ -3970,30 +3661,16 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
 
   const handleCellSave = async () => {
     if (!editCell) return;
-    await saveExercise(editCell.exercise, editCell.field, editValue);
+    const { exercise, field } = editCell;
     setEditCell(null);
+    await saveExercise(exercise, field, editValue);
   };
 
+  // ✓ Log: make sure today's entry is saved, then clear the inputs for the next set
   const handleLogEntry = async (exercise) => {
     const d = (progressData[clientKey] || {})[exercise];
     if (!d || (!d.sets && !d.reps && !d.weight)) return;
-    const entry = {
-      clientId: clientKey, exercise,
-      sets: d.sets || "", reps: d.reps || "", weight: d.weight || "",
-      date: new Date().toLocaleDateString()
-    };
-    await logHistory(exercise);
-    // Update latestHistory inline immediately
-    setLatestHistory(prev => ({
-      ...prev,
-      [clientKey]: { ...(prev[clientKey] || {}), [exercise]: entry }
-    }));
-    // Update expandable history for this exercise
-    setHistoryData(prev => {
-      const histKey = clientKey + ":" + exercise;
-      return { ...prev, [histKey]: [entry, ...(prev[histKey] || [])] };
-    });
-    // Reset current values after logging
+    await upsertTodayHistory(exercise, d);
     setProgressData(prev => ({ ...prev, [clientKey]: { ...(prev[clientKey]||{}), [exercise]: { sets:"", reps:"", weight:"", notes:"" } } }));
     await sbFetch(`progress?clientId=eq.${clientKey}&exercise=eq.${encodeURIComponent(exercise)}`, "PATCH", { sets:"", reps:"", weight:"", updatedAt:"" });
   };
@@ -4127,7 +3804,7 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
             />
             {search && (
               <div
-                onClick={()=>{ setSearch(""); setSelectedClient(null); }}
+                onClick={()=>setSearch("")}
                 style={{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)",cursor:"pointer",color:"var(--muted)",fontSize:18,lineHeight:1}}
               >✕</div>
             )}
@@ -4176,7 +3853,7 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
           </div>
           {openClients.length > 0 && (
             <div style={{marginTop:12,fontSize:13,color:"var(--muted)"}}>
-              Open: {openClients.map(c=><span key={c.id} style={{color:"var(--accent)",fontWeight:600,marginRight:8}}>{c.name.split(" ")[0]}</span>)}
+              Open: {openClients.map(c=><span key={c.id} style={{color:"var(--accent)",fontWeight:600,marginRight:8}}>{shortName(c, clients)}</span>)}
             </div>
           )}
         </div>
@@ -4196,7 +3873,7 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
                   borderBottom:activeClientId===c.id?"2px solid var(--accent)":"1px solid var(--border)",
                   transition:"all 0.15s",userSelect:"none"
                 }}>
-                  {c.name.split(" ")[0]}
+                  {shortName(c, clients)}
                 </div>
                 <div onClick={()=>{
                   const remaining = openClients.filter(x=>x.id!==c.id);
@@ -4567,158 +4244,6 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
         </div>
       )}
 
-      {/* History Drawer — full-screen panel */}
-
-
-      {historyDrawer && (() => {
-        const histKey = historyDrawer.clientId + ":" + historyDrawer.exercise;
-        const entries = (historyData[histKey] || []).slice().reverse(); // oldest first for chart
-        const latest = entries.length > 0 ? entries[entries.length - 1] : null;
-        const chartData = entries.filter(e => e.weight && !isNaN(parseFloat(e.weight))).map(e => ({
-          date: e.date ? e.date.slice(5) : "",
-          weight: parseFloat(e.weight),
-          sets: e.sets,
-          reps: e.reps
-        }));
-        const maxWeight = chartData.length > 0 ? Math.max(...chartData.map(d=>d.weight)) : 0;
-        const minWeight = chartData.length > 0 ? Math.min(...chartData.map(d=>d.weight)) : 0;
-        const clientName = openClients.find(c=>c.id===historyDrawer.clientId)?.name || "";
-        return (
-          <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.85)",zIndex:500,display:"flex",alignItems:"center",justifyContent:"center",padding:24}}
-            onClick={e=>e.target===e.currentTarget&&setHistoryDrawer(null)}>
-            <div style={{
-              background:"var(--panel)",borderRadius:8,width:"100%",maxWidth:860,maxHeight:"90vh",
-              display:"flex",flexDirection:"column",overflow:"hidden",
-              border:"1px solid var(--border)",boxShadow:"0 24px 80px rgba(0,0,0,0.6)"
-            }}>
-              {/* Header */}
-              <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"20px 28px",borderBottom:"1px solid var(--border)",flexShrink:0}}>
-                <div>
-                  <div className="bebas" style={{fontSize:26,color:"var(--text)",letterSpacing:1}}>{historyDrawer.exercise}</div>
-                  <div style={{fontSize:12,color:"var(--muted)",marginTop:2}}>{clientName} · {entries.length} session{entries.length!==1?"s":""} logged</div>
-                </div>
-                {latest && (
-                  <div style={{display:"flex",gap:20,marginRight:40}}>
-                    {[["Last Sets",latest.sets],["Last Reps",latest.reps],["Last Weight",latest.weight?(latest.weight+" lbs"):null]].map(([label,val])=>val?(
-                      <div key={label} style={{textAlign:"center"}}>
-                        <div style={{fontSize:22,fontWeight:700,color:"var(--accent)"}}>{val}</div>
-                        <div style={{fontSize:11,color:"var(--muted)",textTransform:"uppercase",letterSpacing:1}}>{label}</div>
-                      </div>
-                    ):null)}
-                  </div>
-                )}
-                <button className="modal-close" style={{fontSize:22}} onClick={()=>setHistoryDrawer(null)}>✕</button>
-              </div>
-
-              <div style={{overflowY:"auto",flex:1,padding:"24px 28px"}}>
-                {entries.length === 0 ? (
-                  <div style={{textAlign:"center",color:"var(--muted)",padding:"60px 0"}}>
-                    <div style={{fontSize:48,marginBottom:12}}>📋</div>
-                    <div style={{fontSize:16,fontWeight:600,marginBottom:6}}>No history yet</div>
-                    <div style={{fontSize:13}}>Fill in sets / reps / weight and click ✓ Log to save an entry.</div>
-                  </div>
-                ) : (
-                  <>
-                    {/* Weight chart */}
-                    {chartData.length > 1 && (
-                      <div style={{marginBottom:28}}>
-                        <div style={{fontSize:11,textTransform:"uppercase",letterSpacing:2,color:"var(--muted)",marginBottom:12}}>Weight Progress</div>
-                        <div style={{height:160,position:"relative",background:"var(--charcoal)",borderRadius:6,padding:"16px 16px 32px",border:"1px solid var(--border)"}}>
-                          <svg width="100%" height="100%" viewBox={`0 0 ${chartData.length*2} 100`} preserveAspectRatio="none" style={{overflow:"visible"}}>
-                            <defs>
-                              <linearGradient id="wGrad" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="0%" stopColor="#3ec9c9" stopOpacity="0.3"/>
-                                <stop offset="100%" stopColor="#3ec9c9" stopOpacity="0"/>
-                              </linearGradient>
-                            </defs>
-                            {chartData.length > 1 && (() => {
-                              const range = maxWeight - minWeight || 1;
-                              const pts = chartData.map((d,i) => {
-                                const x = (i/(chartData.length-1))*100;
-                                const y = 90 - ((d.weight - minWeight)/range)*80;
-                                return `${x},${y}`;
-                              });
-                              const areaPath = `M${pts[0]} ` + pts.slice(1).map(p=>`L${p}`).join(" ") + ` L100,100 L0,100 Z`;
-                              const linePath = `M${pts[0]} ` + pts.slice(1).map(p=>`L${p}`).join(" ");
-                              return (
-                                <>
-                                  <path d={areaPath} fill="url(#wGrad)" />
-                                  <path d={linePath} fill="none" stroke="#3ec9c9" strokeWidth="0.8" vectorEffect="non-scaling-stroke" />
-                                  {chartData.map((d,i) => {
-                                    const [x,y] = pts[i].split(",");
-                                    return <circle key={i} cx={x} cy={y} r="3" fill="#3ec9c9" vectorEffect="non-scaling-stroke" />;
-                                  })}
-                                </>
-                              );
-                            })()}
-                          </svg>
-                          {/* X axis labels */}
-                          <div style={{position:"absolute",bottom:6,left:16,right:16,display:"flex",justifyContent:"space-between"}}>
-                            {chartData.filter((_,i)=>i===0||i===chartData.length-1||(chartData.length>4&&i===Math.floor(chartData.length/2))).map((d,i)=>(
-                              <div key={i} style={{fontSize:10,color:"var(--muted)"}}>{d.date}</div>
-                            ))}
-                          </div>
-                          {/* Y axis labels */}
-                          <div style={{position:"absolute",top:16,left:4,fontSize:9,color:"var(--muted)"}}>{maxWeight}lbs</div>
-                          <div style={{position:"absolute",bottom:32,left:4,fontSize:9,color:"var(--muted)"}}>{minWeight}lbs</div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* History table */}
-                    <div style={{fontSize:11,textTransform:"uppercase",letterSpacing:2,color:"var(--muted)",marginBottom:12}}>Session Log</div>
-                    <table style={{width:"100%",borderCollapse:"collapse"}}>
-                      <thead>
-                        <tr style={{borderBottom:"1px solid var(--border)"}}>
-                          {["Date","Sets","Reps","Weight",""].map(h=>(
-                            <th key={h} style={{padding:"8px 16px",textAlign:"center",fontSize:11,fontWeight:700,color:"var(--muted)",letterSpacing:1,textTransform:"uppercase"}}>{h}</th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {[...entries].reverse().map((e,i)=>(
-                          <tr key={i} style={{borderBottom:"1px solid var(--border)",background:i===0?"#3ec9c910":"transparent",transition:"background 0.1s"}}>
-                            <td style={{padding:"12px 16px",fontSize:13,color:"var(--muted)",textAlign:"center"}}>{e.date||"—"}</td>
-                            <td style={{padding:"12px 16px",fontSize:15,fontWeight:700,textAlign:"center",color:"var(--text)"}}>{e.sets||"—"}</td>
-                            <td style={{padding:"12px 16px",fontSize:15,fontWeight:700,textAlign:"center",color:"var(--accent)"}}>{e.reps||"—"}</td>
-                            <td style={{padding:"12px 16px",fontSize:15,fontWeight:700,textAlign:"center",color:"var(--text)"}}>{e.weight?e.weight+" lbs":"—"}</td>
-                            <td style={{padding:"12px 8px",textAlign:"center"}}>
-                              <div onClick={async()=>{
-                                if (!window.confirm("Delete this entry?")) return;
-                                const histKey = historyDrawer.clientId + ":" + historyDrawer.exercise;
-                                // Remove from local state (match by index in reversed array)
-                                const allEntries = historyData[histKey] || [];
-                                const reversedIdx = allEntries.length - 1 - ([...entries].reverse().indexOf(e));
-                                // If entry has an id, delete from Supabase
-                                if (e.id) {
-                                  await sbFetch(`progress_history?id=eq.${e.id}`, "DELETE");
-                                }
-                                setHistoryData(prev => ({
-                                  ...prev,
-                                  [histKey]: prev[histKey].filter((_,idx) => idx !== reversedIdx)
-                                }));
-                              }} style={{
-                                display:"inline-flex",alignItems:"center",justifyContent:"center",
-                                width:24,height:24,borderRadius:4,cursor:"pointer",
-                                color:"var(--muted)",fontSize:14,fontWeight:700,
-                                border:"1px solid transparent",transition:"all 0.15s"
-                              }}
-                              onMouseEnter={e=>{ e.currentTarget.style.color="var(--red)"; e.currentTarget.style.borderColor="var(--red)"; e.currentTarget.style.background="#ef444415"; }}
-                              onMouseLeave={e=>{ e.currentTarget.style.color="var(--muted)"; e.currentTarget.style.borderColor="transparent"; e.currentTarget.style.background="transparent"; }}
-                              >✕</div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-        );
-      })()}
-
       {/* Add Exercise Modal */}
       {addExercise && (
         <div className="modal-overlay" onClick={e=>e.target===e.currentTarget&&setAddExercise(false)}>
@@ -4764,7 +4289,6 @@ function TrainerExercises({ weekPlans, setWeekPlans, currentWeekIdx, setCurrentW
   const [newExGroup, setNewExGroup] = useState("Chest");
   const [newExSubGroup, setNewExSubGroup] = useState("");
   const [exSaveStatus, setExSaveStatus] = useState(null); // null | "saving" | "saved" | "error"
-  const [weekOffset, setWeekOffset] = useState(0); // which 6-week cycle we're in
   const dragItem = useRef(null);
   const dragOverItem = useRef(null);
 
@@ -5178,7 +4702,6 @@ function TrainerAnalytics({ clients, sessions }) {
   const weekOpen = weekSessions.reduce((a,s) => a+Math.max(0,MAX_GROUP_SIZE-s.clientIds.length), 0);
   const weekFillPct = weekCapacity > 0 ? Math.round((weekBooked/weekCapacity)*100) : 0;
   const weekUniqueClients = new Set(weekSessions.flatMap(s=>s.clientIds)).size;
-  const weekPastSessions = weekSessions.filter(s => s.date < todayStr || (s.date === todayStr));
   const weekUpcoming = weekSessions.filter(s => s.date > todayStr);
 
   // Sessions in selected month
@@ -5191,7 +4714,7 @@ function TrainerAnalytics({ clients, sessions }) {
     const d = String(i+1).padStart(2,"0");
     const dateStr = `${monthKey}-${d}`;
     const daySessions = monthSessions.filter(s => s.date === dateStr);
-    const totalSlots = daySessions.reduce((acc,s) => acc + 7, 0);
+    const totalSlots = daySessions.length * MAX_GROUP_SIZE;
     const booked = daySessions.reduce((acc,s) => acc + s.clientIds.length, 0);
     const open = daySessions.reduce((acc,s) => acc + Math.max(0, MAX_GROUP_SIZE - s.clientIds.length), 0);
     return { day: i+1, dateStr, sessions: daySessions.length, booked, open, totalSlots };
@@ -5201,7 +4724,7 @@ function TrainerAnalytics({ clients, sessions }) {
   const totalSessions = monthSessions.length;
   const totalBooked = monthSessions.reduce((a,s) => a+s.clientIds.length, 0);
   const totalOpen = monthSessions.reduce((a,s) => a + Math.max(0, MAX_GROUP_SIZE-s.clientIds.length), 0);
-  const totalCapacity = totalSessions * 7;
+  const totalCapacity = totalSessions * MAX_GROUP_SIZE;
   const fillPct = totalCapacity > 0 ? Math.round((totalBooked/totalCapacity)*100) : 0;
 
   // Sessions remaining (future)
@@ -5213,16 +4736,14 @@ function TrainerAnalytics({ clients, sessions }) {
   const clientStats = [...clients]
     .filter(c => c.active)
     .map(c => ({
-      name: c.name.split(" ")[0],
+      id: c.id,
+      name: shortName(c, clients),
       used: calcSessionsDone(c, sessions),
       total: c.sessionsTotal || 0,
       left: Math.max(0, (c.sessionsTotal||0) - calcSessionsDone(c, sessions)),
       pct: c.sessionsTotal > 0 ? Math.round((calcSessionsDone(c, sessions)/c.sessionsTotal)*100) : 0
     }))
     .sort((a,b) => b.pct - a.pct);
-
-  // Months with data for nav
-  const monthsWithData = [...new Set(dated.map(s => s.date.slice(0,7)))].sort();
 
   // Chart max for scaling
   const maxDayBooked = dayData.length > 0 ? Math.max(...dayData.map(d=>d.booked)) : 1;
@@ -5363,7 +4884,7 @@ function TrainerAnalytics({ clients, sessions }) {
         <div style={{fontSize:11,textTransform:"uppercase",letterSpacing:2,color:"var(--muted)",marginBottom:16}}>Client Package Usage</div>
         <div style={{display:"flex",flexDirection:"column",gap:10}}>
           {clientStats.map(c => (
-            <div key={c.name} style={{display:"flex",alignItems:"center",gap:12}}>
+            <div key={c.id} style={{display:"flex",alignItems:"center",gap:12}}>
               <div style={{width:90,fontSize:12,fontWeight:600,color:"var(--text)",flexShrink:0,textOverflow:"ellipsis",overflow:"hidden",whiteSpace:"nowrap"}}>{c.name}</div>
               <div style={{flex:1,height:10,background:"var(--panel)",borderRadius:5,overflow:"hidden",position:"relative"}}>
                 <div style={{
@@ -5389,7 +4910,7 @@ function TrainerAnalytics({ clients, sessions }) {
 }
 
 // ─── AI Agent ─────────────────────────────────────────────────────────────────
-function AIAgent({ clients, sessions, setSessions, library, onReminder, recurringReminders, setRecurringReminders, savedWorkouts, assignedWorkouts, setAssignedWorkouts }) {
+function AIAgent({ clients, sessions, setSessions, library, onReminder, recurringReminders, setRecurringReminders, customInstructions, setCustomInstructions, savedWorkouts, assignedWorkouts, setAssignedWorkouts }) {
   const [messages, setMessages] = useState([
     { role: "assistant", text: "Woof! 🐾 I'm Blu, your gym assistant. I can help you manage your schedule, clients, and workouts. What do you need?" }
   ]);
@@ -5407,44 +4928,45 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
   const executeAction = async (action, params) => {
     switch(action) {
       case "clear_past_sessions": {
-        // Keep sessions but remove all clientIds from past sessions
-        const updated = sessions.map(s => {
-          if (s.date && s.date < todayStr) return { ...s, clientIds: [] };
-          return s;
-        });
-        const pastSessions = updated.filter(s => s.date && s.date < todayStr);
-        // Batch update in Supabase
-        for (let i = 0; i < pastSessions.length; i += 50) {
-          const batch = pastSessions.slice(i, i+50);
-          for (const s of batch) {
-            await sbFetch(`sessions?id=eq.${s.id}`, "PATCH", { clientIds: [] });
-          }
+        // Destructive: package counts ("sessions done") are calculated from past bookings
+        const pastBooked = sessions.filter(s => s.date && s.date < todayStr && s.clientIds.length > 0);
+        if (pastBooked.length === 0) return "There are no past bookings to clear.";
+        const ok = window.confirm(
+          `This removes every client from ${pastBooked.length} past session${pastBooked.length!==1?"s":""}.\n\n` +
+          `Clients' "sessions done" counts and session history are calculated from these bookings, so they will reset ` +
+          `(except clients with a manual "Sessions Done Right Now" baseline).\n\nThis can't be undone. Continue?`
+        );
+        if (!ok) return "Cancelled — nothing was changed.";
+        for (const s of pastBooked) {
+          await sbFetch(`sessions?id=eq.${encodeURIComponent(s.id)}`, "PATCH", { clientIds: JSON.stringify([]) });
         }
-        setSessions(updated);
-        const count = pastSessions.length;
-        return `✓ Cleared client names from ${count} past session${count!==1?"s":""}. Time slots kept.`;
+        setSessions(prev => prev.map(s => (s.date && s.date < todayStr) ? { ...s, clientIds: [] } : s));
+        return `✓ Cleared client names from ${pastBooked.length} past session${pastBooked.length!==1?"s":""}. Time slots kept.`;
       }
       case "clear_week_sessions": {
         const weekStr = params?.week || "";
-        const updated = sessions.map(s => {
-          if (s.date && s.date >= weekStr && s.date < params?.weekEnd) return { ...s, clientIds: [] };
-          return s;
-        });
-        const cleared = updated.filter(s => s.date && s.date >= weekStr && s.date < params?.weekEnd);
-        for (const s of cleared) {
-          await sbFetch(`sessions?id=eq.${s.id}`, "PATCH", { clientIds: [] });
+        const weekEnd = params?.weekEnd || "";
+        if (!weekStr || !weekEnd) return "⚠️ Need a week start and end date.";
+        const inRange = s => s.date && s.date >= weekStr && s.date < weekEnd;
+        const toClear = sessions.filter(s => inRange(s) && s.clientIds.length > 0);
+        if (toClear.length === 0) return "No bookings in that week.";
+        if (!window.confirm(`Remove all clients from ${toClear.length} session${toClear.length!==1?"s":""} between ${weekStr} and ${weekEnd}? This can't be undone.`)) return "Cancelled — nothing was changed.";
+        for (const s of toClear) {
+          await sbFetch(`sessions?id=eq.${encodeURIComponent(s.id)}`, "PATCH", { clientIds: JSON.stringify([]) });
         }
-        setSessions(updated);
-        return `✓ Cleared ${cleared.length} sessions for the selected week.`;
+        setSessions(prev => prev.map(s => inRange(s) ? { ...s, clientIds: [] } : s));
+        return `✓ Cleared ${toClear.length} sessions for the selected week.`;
       }
       case "send_workout": {
         const { clientName, workoutTitle } = params;
-        const client = clients.find(c => c.name.toLowerCase().includes((clientName||"").toLowerCase()));
-        if (!client) return `⚠️ Could not find client "${clientName}".`;
+        const { client, matches } = findClientByName(clients, clientName);
+        if (!client) return matches.length > 1
+          ? `⚠️ "${clientName}" matches ${matches.map(c=>c.name).join(", ")} — which one?`
+          : `⚠️ Could not find client "${clientName}".`;
         const workout = (savedWorkouts||[]).find(w => w.title?.toLowerCase().includes((workoutTitle||"").toLowerCase()));
         if (!workout) return `⚠️ Could not find a saved workout matching "${workoutTitle}". Save it in Workout Builder first.`;
         const clientWorkouts = assignedWorkouts?.[client.id] || [];
-        const updated = { ...assignedWorkouts, [client.id]: [{ ...workout, sentAt: new Date().toLocaleDateString(), sentBy: "trainer" }, ...clientWorkouts] };
+        const updated = { ...assignedWorkouts, [client.id]: [{ ...workout, sentAt: todayISO(), sentBy: "trainer" }, ...clientWorkouts] };
         setAssignedWorkouts(updated);
         return `✓ Sent "${workout.title}" to ${client.name}! They'll see it in their Blu chat.`;
       }
@@ -5456,9 +4978,7 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
       case "set_recurring_reminder": {
         const { message, frequency, day, time } = params;
         const newReminder = { id: Date.now(), message, frequency: frequency||"daily", day: day||null, time: time||"09:00" };
-        const updated = [...recurringReminders, newReminder];
-        setRecurringReminders(updated);
-        try { localStorage.setItem("ml_recurring_reminders", JSON.stringify(updated)); } catch {}
+        setRecurringReminders(prev => [...(prev || []), newReminder]);
         const freqLabel = frequency === "weekly" ? `every ${day}` : frequency === "weekdays" ? "every weekday" : "daily";
         return `✓ Recurring reminder set! Blu will remind you "${message}" ${freqLabel} at ${time}.`;
       }
@@ -5472,9 +4992,7 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
       case "delete_reminder": {
         const idx = (params?.index || 1) - 1;
         if (idx < 0 || idx >= recurringReminders.length) return "Couldn't find that reminder.";
-        const updated = recurringReminders.filter((_,i) => i !== idx);
-        setRecurringReminders(updated);
-        try { localStorage.setItem("ml_recurring_reminders", JSON.stringify(updated)); } catch {}
+        setRecurringReminders(prev => (prev || []).filter((_,i) => i !== idx));
         return `✓ Reminder deleted.`;
       }
       case "show_stats": {
@@ -5499,17 +5017,18 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
         const id = "s_" + date + "_" + time.replace(":00","").replace(" ","_");
         const existing = sessions.find(s => s.id === id || (s.date === date && s.time === time));
         if (existing) return `⚠️ A session already exists on ${date} at ${time}.`;
-        const newSession = { id, date, time, clientIds: [], notes: "" };
-        await sbFetch("sessions", "POST", [newSession], { Prefer: "resolution=merge-duplicates,return=minimal" });
+        const newSession = { id, date, time, clientIds: [], exceptions: [], notes: "" };
+        await store.upsertOne("gym_sessions", newSession);
         setSessions(prev => [...prev, newSession]);
         return `✓ Added session on ${date} at ${time}.`;
       }
       case "update_progress": {
-        const { clientName, exercise, sets, reps, weight, muscleGroup } = params;
-        // Find client by name (fuzzy match)
-        const client = clients.find(c => c.name.toLowerCase().includes(clientName.toLowerCase()));
-        if (!client) return `⚠️ Could not find client "${clientName}".`;
-        const updatedAt = new Date().toLocaleDateString();
+        const { clientName, exercise, sets, reps, weight } = params;
+        const { client, matches } = findClientByName(clients, clientName);
+        if (!client) return matches.length > 1
+          ? `⚠️ "${clientName}" matches ${matches.map(c=>c.name).join(", ")} — which one?`
+          : `⚠️ Could not find client "${clientName}".`;
+        const updatedAt = todayISO();
         const row = {
           clientId: client.id,
           exercise,
@@ -5561,7 +5080,7 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
               if (!c) return null;
               const done = calcSessionsDone(c, sessions);
               const total = c.sessionsTotal || 0;
-              return { name: c.name.split(" ")[0], pkg: total > 0 ? `${done}/${total}` : null };
+              return { name: shortName(c, clients), pkg: total > 0 ? `${done}/${total}` : null };
             })
             .filter(Boolean);
           const names = clientData.map(x => x.name).join("/");
@@ -5594,7 +5113,7 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
         .sort((a,b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
       const availableSlotsStr = partialSessions.length > 0
         ? partialSessions.map(s => {
-            const clientNames = s.clientIds.map(id => { const c = clients.find(x=>x.id===id); return c ? c.name.split(" ")[0] : "?"; }).join(", ");
+            const clientNames = s.clientIds.map(id => { const c = clients.find(x=>x.id===id); return c ? shortName(c, clients) : "?"; }).join(", ");
             return `${s.date} ${s.time} — ${s.clientIds.length}/${MAX_GROUP_SIZE} spots filled (${clientNames}) — ${MAX_GROUP_SIZE - s.clientIds.length} open`;
           }).join("\n")
         : "No partially-filled upcoming sessions.";
@@ -5629,7 +5148,7 @@ You can execute the following actions by responding with a JSON block like this:
 <action>{"type":"action_name","params":{}}</action>
 
 Available actions:
-- clear_past_sessions — removes all client names from past sessions (keeps time slots)
+- clear_past_sessions — removes all client names from past sessions (keeps time slots). Only use this when the trainer explicitly asks to clear past bookings; the app will ask them to confirm because it resets package counts.
 - show_stats — shows gym statistics
 - list_clients — lists all clients
 - available_slots — lists all upcoming sessions that have open spots (already have clients but aren't full)
@@ -5689,21 +5208,13 @@ Always confirm what you did after executing an action.
 For anything else, just respond conversationally and helpfully.
 Keep responses concise.` + (customInstructions ? "\n\nAdditional instructions from the trainer:\n" + customInstructions : "");
 
-      const response = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 1000,
-          system: systemPrompt,
-          messages: [
-            ...messages.filter(m=>m.role!=="system").map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.text })),
-            { role: "user", content: userMsg }
-          ]
-        })
+      // The API requires the conversation to start with a user message, so skip Blu's greeting
+      const history = messages.slice(1).filter(m => m.text).map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.text }));
+      const data = await callClaude({
+        max_tokens: 1000,
+        system: systemPrompt,
+        messages: [...history.slice(-30), { role: "user", content: userMsg }]
       });
-
-      const data = await response.json();
       const rawText = data.content?.[0]?.text || "Sorry, I couldn't process that.";
 
       // Check for action tags
@@ -5737,9 +5248,6 @@ ${actionResult}` : displayText),
 
   const [open, setOpen] = useState(false);
   const [showInstructions, setShowInstructions] = useState(false);
-  const [customInstructions, setCustomInstructions] = useState(() => {
-    try { return localStorage.getItem("ml_agent_instructions") || ""; } catch { return ""; }
-  });
 
   return (
     <>
@@ -5773,10 +5281,7 @@ ${actionResult}` : displayText),
               <div style={{padding:"0 12px 12px"}}>
                 <textarea
                   value={customInstructions}
-                  onChange={e => {
-                    setCustomInstructions(e.target.value);
-                    try { localStorage.setItem("ml_agent_instructions", e.target.value); } catch {}
-                  }}
+                  onChange={e => setCustomInstructions(e.target.value)}
                   placeholder={"Give the agent specific behaviours, e.g.:\n• Always greet clients by first name\n• When I say 'log it', save the last mentioned exercise\n• Suggest supersets when generating workouts"}
                   rows={5}
                   style={{width:"100%",background:"var(--charcoal)",border:"1px solid var(--border)",borderRadius:6,color:"var(--text)",fontSize:12,padding:"10px",resize:"vertical",outline:"none",boxSizing:"border-box",lineHeight:1.5}}
@@ -5795,11 +5300,7 @@ ${actionResult}` : displayText),
                 return (
                   <div key={r.id} style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:4}}>
                     <span style={{fontSize:11,color:"var(--text)"}}>{r.message} <span style={{color:"var(--muted)"}}>— {freqLabel} {r.time}</span></span>
-                    <div onClick={()=>{
-                      const updated = recurringReminders.filter((_,idx)=>idx!==i);
-                      setRecurringReminders(updated);
-                      try { localStorage.setItem("ml_recurring_reminders", JSON.stringify(updated)); } catch {}
-                    }} style={{cursor:"pointer",color:"var(--muted)",fontSize:12,marginLeft:8,padding:"0 4px"}}>✕</div>
+                    <div onClick={()=>setRecurringReminders(prev => (prev||[]).filter((_,idx)=>idx!==i))} style={{cursor:"pointer",color:"var(--muted)",fontSize:12,marginLeft:8,padding:"0 4px"}}>✕</div>
                   </div>
                 );
               })}
@@ -5810,7 +5311,7 @@ ${actionResult}` : displayText),
           <div style={{padding:"10px 12px",borderBottom:"1px solid var(--border)",display:"flex",gap:6,flexWrap:"wrap"}}>
             {[
               "Generate a full body workout",
-              "Clear all past session bookings",
+              "Give me today's recap",
               "Show me gym stats",
             ].map(s => (
               <div key={s} onClick={()=>setInput(s)} style={{
@@ -6011,7 +5512,7 @@ function ClientPrograms({ workouts }) {
 }
 
 // ─── Client App ───────────────────────────────────────────────────────────────
-function ClientApp({ user, clients, sessions, saveClients, onLogout, bluFAQ, assignedWorkouts }) {
+function ClientApp({ user, clients, sessions, onLogout, bluFAQ, assignedWorkouts }) {
   const [tab, setTab] = useState("schedule");
   const nav = [
     { id:"schedule", icon:"📅", label:"My Schedule" },
@@ -6092,7 +5593,7 @@ function ExRow({ ex, idx, showMoveUp, showMoveDown, onUpdate, onRemove, onMove }
           style={{flex:1,padding:"4px 6px",background:"var(--panel)",border:"1px solid var(--border)",borderRadius:4,color:"var(--text)",fontSize:11,outline:"none",boxSizing:"border-box"}} />
         {ex.notes && ex.notes !== savedNote && (
           <button onClick={saveNote} title="Save note for this exercise"
-            style={{flexShrink:0,padding:"3px 8px",background:"transparent",border:"1px solid var(--accent)",borderRadius:4,color:noteSaved?"var(--black)":"var(--accent)",background:noteSaved?"var(--accent)":"transparent",fontSize:10,cursor:"pointer",whiteSpace:"nowrap",transition:"all 0.2s"}}>
+            style={{flexShrink:0,padding:"3px 8px",border:"1px solid var(--accent)",borderRadius:4,color:noteSaved?"var(--black)":"var(--accent)",background:noteSaved?"var(--accent)":"transparent",fontSize:10,cursor:"pointer",whiteSpace:"nowrap",transition:"all 0.2s"}}>
             {noteSaved ? "✓ Saved" : "💾 Save"}
           </button>
         )}
@@ -6158,11 +5659,7 @@ function WorkoutGenerator({ library, clients, savedWorkouts, setSavedWorkouts })
     const selectedClient = clients.find(c=>c.id===clientId);
 
     try {
-      const response = await fetch("/api/chat", {
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body: JSON.stringify({
-          model:"claude-sonnet-4-20250514",
+      const data = await callClaude({
           max_tokens:1500,
           system:`You are a professional personal trainer building structured workouts. Always respond ONLY with valid JSON — no markdown, no explanation, just the JSON object.`,
           messages:[{
@@ -6195,13 +5692,11 @@ Respond with ONLY this JSON format:
   "cooldown": "brief cooldown suggestion"
 }`
           }]
-        })
       });
-      const data = await response.json();
       const raw = data.content?.[0]?.text || "{}";
       const clean = raw.replace(/```json|```/g,"").trim();
       const parsed = JSON.parse(clean);
-      setWorkout({ ...parsed, clientName: selectedClient?.name || null, generatedAt: new Date().toLocaleDateString() });
+      setWorkout({ ...parsed, clientName: selectedClient?.name || null, generatedAt: todayISO() });
     } catch(e) {
       setWorkout({ error: "Couldn't generate workout. Try again." });
     }
@@ -6281,7 +5776,7 @@ Respond with ONLY this JSON format:
       duration: `${manualExercises.length * 5}-${manualExercises.length * 8} min`,
       exercises: manualExercises,
       clientName: selectedClient?.name || null,
-      generatedAt: new Date().toLocaleDateString()
+      generatedAt: todayISO()
     };
     setSavedWorkouts(prev => {
       const w2 = { ...w, id: editingWorkoutId || w.id };
@@ -6684,14 +6179,11 @@ function TrainerBluFAQ({ bluFAQ, setBluFAQ }) {
       updated = [...bluFAQ, { question: question.trim(), answer: answer.trim() }];
     }
     setBluFAQ(updated);
-    try { localStorage.setItem("ml_blu_faq", JSON.stringify(updated)); } catch {}
     setQuestion(""); setAnswer("");
   };
 
   const remove = (i) => {
-    const updated = bluFAQ.filter((_,idx) => idx !== i);
-    setBluFAQ(updated);
-    try { localStorage.setItem("ml_blu_faq", JSON.stringify(updated)); } catch {}
+    setBluFAQ(bluFAQ.filter((_,idx) => idx !== i));
   };
 
   const startEdit = (i) => {
@@ -6835,20 +6327,13 @@ ${assignedStr}${faqStr}
 Keep responses short, friendly, and encouraging. You're like a supportive gym buddy.
 Do NOT discuss other clients or trainer-only data.`;
 
-      const response = await fetch("/api/chat", {
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body: JSON.stringify({
-          model:"claude-sonnet-4-20250514",
-          max_tokens:500,
-          system: systemPrompt,
-          messages: [
-            ...messages.map(m=>({ role:m.role==="assistant"?"assistant":"user", content:m.text })),
-            { role:"user", content:userMsg }
-          ]
-        })
+      // The API requires the conversation to start with a user message, so skip Blu's greeting
+      const history = messages.slice(1).map(m=>({ role:m.role==="assistant"?"assistant":"user", content:m.text }));
+      const data = await callClaude({
+        max_tokens: 500,
+        system: systemPrompt,
+        messages: [...history.slice(-20), { role:"user", content:userMsg }]
       });
-      const data = await response.json();
       const text = data.content?.[0]?.text || "Woof! Something went wrong, try again.";
       setMessages(prev => [...prev, { role:"assistant", text }]);
     } catch {
@@ -6908,11 +6393,11 @@ Do NOT discuss other clients or trainer-only data.`;
 }
 
 function ClientSchedule({ client, mySessions, sessionsDone }) {
-  if (!client) return null;
   const today = new Date();
   const [viewYear, setViewYear] = useState(today.getFullYear());
   const [viewMonth, setViewMonth] = useState(today.getMonth());
   const [selectedDate, setSelectedDate] = useState(null);
+  if (!client) return null;
 
   const MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
   const DAY_NAMES = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
@@ -7187,46 +6672,41 @@ function ClientAvailability({ client }) {
 
   const dateKey = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
 
-  // Build list of upcoming Mondays through end of year
+  // The next 16 Mondays — a rolling window, so it keeps working across New Year
+  const WEEKS_AHEAD = 16;
   const getUpcomingWeeks = () => {
     const today = new Date(); today.setHours(0,0,0,0);
     const dow = today.getDay();
     const daysUntilNextMon = dow === 1 ? 7 : (8 - dow) % 7 || 7;
-    const endOfYear = new Date(today.getFullYear(), 11, 31);
-    const weeks = [];
-    let w = 0;
-    while (true) {
+    return Array.from({ length: WEEKS_AHEAD }, (_, w) => {
       const monday = new Date(today);
       monday.setDate(today.getDate() + daysUntilNextMon + w * 7);
-      if (monday > endOfYear) break;
-      weeks.push(monday);
-      w++;
-    }
-    return weeks;
+      return monday;
+    });
   };
 
   const upcomingWeeks = getUpcomingWeeks();
 
-  // Group weeks by month
+  // Group weeks by month ("YYYY-MM" so December and January of different years never mix)
   const MONTH_NAMES_FULL = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+  const monthKeyOf = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
   const weeksByMonth = {};
   upcomingWeeks.forEach(monday => {
-    const mk = monday.getMonth();
+    const mk = monthKeyOf(monday);
     if (!weeksByMonth[mk]) weeksByMonth[mk] = [];
     weeksByMonth[mk].push(monday);
   });
-  const availableMonths = Object.keys(weeksByMonth).map(Number);
+  const availableMonths = Object.keys(weeksByMonth);
+  const monthLabel = (mk) => { const [y, m] = mk.split("-").map(Number); return MONTH_NAMES_FULL[m-1] + (y !== new Date().getFullYear() ? ` ${y}` : ""); };
 
-  const [selectedMonth, setSelectedMonth] = useState(() => upcomingWeeks[0]?.getMonth() ?? new Date().getMonth());
+  const [selectedMonth, setSelectedMonth] = useState(() => monthKeyOf(upcomingWeeks[0]));
   const [selectedWeek, setSelectedWeek] = useState(upcomingWeeks[0]);
   const [allData, setAllData] = useState({}); // key: weekMonday dateKey, value: { slots, trainingsWanted, saved }
-  const [saved, setSaved] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
 
   const weekKey = (monday) => dateKey(monday);
 
   const weekLabel = (monday) => {
-    const sat = new Date(monday); sat.setDate(monday.getDate() + 5);
     return `Week of ${MONTH_ABBREVS[monday.getMonth()]} ${monday.getDate()}`;
   };
 
@@ -7259,7 +6739,7 @@ function ClientAvailability({ client }) {
         const wk = row.weekKey;
         if (!wk) return;
         const slots = {};
-        (Array.isArray(row.slots) ? row.slots : JSON.parse(row.slots||"[]")).forEach(s => {
+        parseSlots(row.slots).forEach(s => {
           const parts = s.split(" ");
           if (parts.length >= 3) {
             const dk = parts[0];
@@ -7307,14 +6787,11 @@ function ClientAvailability({ client }) {
     Object.entries(slots).forEach(([dk, times]) => {
       Object.keys(times).forEach(t => flatSlots.push(`${dk} ${t}`));
     });
-    const date = new Date().toLocaleDateString();
-    const row = { clientId: client.id, slots: flatSlots, date, trainingsWanted, weekKey: wk };
+    const row = { clientId: client.id, slots: flatSlots, date: todayISO(), trainingsWanted, weekKey: wk };
     await sbFetch(`availability?on_conflict=clientId,weekKey`, "POST", [row], {
       Prefer: "resolution=merge-duplicates,return=minimal"
     });
     setAllData(prev => ({ ...prev, [wk]: { ...current, slots, trainingsWanted, saved: true } }));
-    setSaved(wk);
-    setTimeout(() => setSaved(false), 100);
   };
 
   const weekDates = getWeekDates(selectedWeek);
@@ -7344,7 +6821,7 @@ function ClientAvailability({ client }) {
                   color:isSelected?"var(--black)":hasSubmitted?"var(--green)":"var(--text)",
                   transition:"all 0.15s",userSelect:"none"
                 }}>
-                  <div style={{fontWeight:700,fontSize:15}}>{MONTH_NAMES_FULL[m]}</div>
+                  <div style={{fontWeight:700,fontSize:15}}>{monthLabel(m)}</div>
                   {hasSubmitted && <div style={{fontSize:10,marginTop:3,opacity:0.8}}>✓ submitted</div>}
                 </div>
               );
@@ -7358,7 +6835,7 @@ function ClientAvailability({ client }) {
         <div className="section-header"><span className="section-title">Select a Week</span></div>
         <div className="section-body">
           <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
-            {(weeksByMonth[selectedMonth]||[]).map((monday, i) => {
+            {(weeksByMonth[selectedMonth]||[]).map((monday) => {
               const wkk = weekKey(monday);
               const hasData = allData[wkk]?.saved;
               const isSelected = wkk === wk;
@@ -7549,8 +7026,13 @@ function ClientProgress({ client, mySessions }) {
 
   useEffect(() => {
     if (!client?.id) { setLoading(false); return; }
-    sbFetch(`progress_history?select=*&clientId=eq.${client.id}&order=date.asc`)
-      .then(rows => { setHistory(Array.isArray(rows) ? rows.filter(r => r.exercise && !r.exercise.startsWith("__")) : []); setLoading(false); })
+    const toTime = (d) => { if (!d) return 0; const t = new Date(d.includes("/") ? d : d + "T12:00:00").getTime(); return isNaN(t) ? 0 : t; };
+    sbFetch(`progress_history?select=*&clientId=eq.${client.id}&order=id.asc`)
+      .then(rows => {
+        const list = Array.isArray(rows) ? rows.filter(r => r.exercise && !r.exercise.startsWith("__")) : [];
+        list.sort((a, b) => toTime(a.date) - toTime(b.date));
+        setHistory(list); setLoading(false);
+      })
       .catch(() => { setHistory([]); setLoading(false); });
   }, [client?.id]);
 
@@ -7574,10 +7056,11 @@ function ClientProgress({ client, mySessions }) {
     } catch(e) { return ym; }
   };
 
-  // Sessions by month
+  // Sessions by month (attended = on or before today)
+  const todayStr = todayISO();
+  const attended = (mySessions||[]).filter(s => s.date && s.date <= todayStr);
   const sessionsByMonth = {};
-  (mySessions||[]).forEach(s => {
-    if (!s.date) return;
+  attended.forEach(s => {
     const month = s.date.slice(0, 7);
     sessionsByMonth[month] = (sessionsByMonth[month] || 0) + 1;
   });
@@ -7617,7 +7100,7 @@ function ClientProgress({ client, mySessions }) {
       <div className="section" style={{marginBottom:20}}>
         <div className="section-header">
           <span className="section-title">Sessions Attended</span>
-          <span style={{fontSize:12,color:"var(--accent)",fontWeight:600}}>{(mySessions||[]).length} total</span>
+          <span style={{fontSize:12,color:"var(--accent)",fontWeight:600}}>{attended.length} total</span>
         </div>
         <div className="section-body">
           {sessionMonths.length === 0
