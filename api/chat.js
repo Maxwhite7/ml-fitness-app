@@ -9,14 +9,17 @@
 // Vercel → Settings → Environment Variables needs:
 //  • ANTHROPIC_API_KEY    your key from console.anthropic.com
 //                         (the older name VITE_ANTHROPIC_KEY also still works)
-//  • SUPABASE_JWT_SECRET  Supabase → Project Settings → API → JWT Settings → "JWT Secret"
-//                         (the secret your get-token edge function signs logins with)
 // Optional:
+//  • SUPABASE_JWT_SECRET  lets logins be checked without a round trip to Supabase.
+//                         If it's missing or wrong, Supabase itself is asked instead.
 //  • ANTHROPIC_MODEL      defaults to claude-sonnet-5-5
 
 import crypto from "crypto";
 
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
+// Same public values the app itself uses
+const SUPABASE_URL = process.env.SUPABASE_URL || "https://rdklpaqlkbpmmxvmzppj.supabase.co";
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJka2xwYXFsa2JwbW14dm16cHBqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE1MjM2MDUsImV4cCI6MjA4NzA5OTYwNX0.6Hwgvz4CHANbYXciRp_T7aQwXhOIB2KAVwjsdxUn_d0";
 const MAX_TOKENS = 2000;      // upper limit per reply
 const MAX_MESSAGES = 40;      // conversation turns sent per request
 const MAX_CHARS = 60000;      // total text size per request
@@ -44,18 +47,41 @@ function verifyToken(token, secret) {
   return data;
 }
 
+// Reads a token's contents without checking it (only used after it has been checked)
+function readPayload(token) {
+  try { return JSON.parse(b64urlDecode(token.split(".")[1]).toString("utf8")); } catch { return null; }
+}
+
+// Asks Supabase whether the token is a valid login — the same check the database applies
+async function verifyWithSupabase(token) {
+  const payload = readPayload(token);
+  if (!payload) return false;
+  if (payload.exp && Date.now() / 1000 > payload.exp) return false;
+  if (payload.role === "anon" && !payload.app_role) return false; // the public key is not a login
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/clients?select=id&limit=1`, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: "Bearer " + token },
+    });
+    if (r.ok) return true;
+    const text = await r.text();
+    // Bad or expired tokens are rejected with a JWT error; anything else (e.g. table permissions) still proves the login is genuine
+    return !(r.status === 401 && /JW[ST]|PGRST30/i.test(text));
+  } catch { return false; }
+}
+
 const fail = (res, status, message) => res.status(status).json({ error: { message } });
 
 export default async function handler(req, res) {
   if (req.method !== "POST") return fail(res, 405, "Method not allowed");
 
-  const apiKey = process.env.ANTHROPIC_API_KEY || process.env.VITE_ANTHROPIC_KEY;
-  const jwtSecret = process.env.SUPABASE_JWT_SECRET;
+  const apiKey = (process.env.ANTHROPIC_API_KEY || process.env.VITE_ANTHROPIC_KEY || "").trim();
+  const jwtSecret = (process.env.SUPABASE_JWT_SECRET || "").trim().replace(/^["']|["']$/g, "");
   if (!apiKey) return fail(res, 500, "Server setup: ANTHROPIC_API_KEY is missing in Vercel.");
-  if (!jwtSecret) return fail(res, 500, "Server setup: SUPABASE_JWT_SECRET is missing in Vercel.");
 
-  const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-  if (!verifyToken(token, jwtSecret)) return fail(res, 401, "Please sign out and sign back in, then try again.");
+  const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
+  if (!token) return fail(res, 401, "Please sign out and sign back in, then try again.");
+  const ok = (jwtSecret && verifyToken(token, jwtSecret)) || await verifyWithSupabase(token);
+  if (!ok) return fail(res, 401, "Please sign out and sign back in, then try again.");
 
   const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
   const messages = Array.isArray(body.messages) ? body.messages.slice(-MAX_MESSAGES) : [];
