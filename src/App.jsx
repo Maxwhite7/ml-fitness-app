@@ -1640,6 +1640,15 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
       .find(s => { const st = timeToMinutes(s.time); return mins >= st - 30 && mins < st + 60; }) || null;
   })();
   const viewedSession = sessionView ? sessions.find(s => s.id === sessionView.id) : null;
+  // Open any group, any day and time
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const openSession = (id) => { setPickerOpen(false); setSessionView({ id, mode: "plan" }); };
+  // Week of the plan for any date: the week shown on the Exercises page now, counted forward or back from this week
+  const weekIdxFor = (iso) => {
+    const mondayOf = (d) => { const x = new Date(d + "T12:00:00"); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); x.setHours(0,0,0,0); return x; };
+    const diff = Math.round((mondayOf(iso) - mondayOf(todayISO())) / (7 * 86400000));
+    return (((currentWeekIdx + diff) % NUM_WEEKS) + NUM_WEEKS) % NUM_WEEKS;
+  };
 
   // Check recurring reminders (every 20s so a minute is never skipped; each fires once per day)
   const firedRef = useRef({});
@@ -1707,7 +1716,7 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
     <div className="app-shell">
       <Sidebar user={user} nav={nav} tab={tab} setTab={setTab} onLogout={onLogout} role="TRAINER" />
       <div className="main-content" style={{overflowY:"auto"}}>
-        <div style={{display:tab==="schedule"?"":"none"}}><TrainerSchedule clients={clients} sessions={sessions} setSessions={setSessions} saveSessions={saveSessions} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} /></div>
+        <div style={{display:tab==="schedule"?"":"none"}}><TrainerSchedule clients={clients} sessions={sessions} setSessions={setSessions} saveSessions={saveSessions} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} onOpenSession={openSession} /></div>
         <div style={{display:tab==="clients"?"":"none"}}><TrainerClients clients={clients} sessions={sessions} saveClients={saveClients} scheduleNotes={scheduleNotes} saveScheduleNotes={saveScheduleNotes} deleteClient={deleteClient} onPreviewClient={onPreviewClient} /></div>
         <div style={{display:tab==="availability"?"":"none"}}><TrainerAvailability clients={clients} sessions={sessions} saveSessions={saveSessions} saveClients={saveClients} hiddenBlocks={hiddenBlocks} setHiddenBlocks={setHiddenBlocks} waitlist={waitlist || []} saveWaitlist={saveWaitlist} /></div>
         <div style={{display:tab==="progress"?"":"none"}}><TrainerProgress clients={clients} sessions={sessions} weekPlans={weekPlans} currentWeekIdx={currentWeekIdx} library={library} /></div>
@@ -1716,16 +1725,24 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
         <div style={{display:tab==="blufaq"?"":"none"}}><TrainerBluFAQ bluFAQ={bluFAQ} setBluFAQ={setBluFAQ} /></div>
         <div style={{display:tab==="workoutgen"?"":"none"}}><WorkoutGenerator library={library} clients={clients} savedWorkouts={savedWorkouts} setSavedWorkouts={setSavedWorkouts} /></div>
       </div>
-      {offerSession && (
-        <div onClick={() => setSessionView({ id: offerSession.id, mode: "plan" })} className="session-pill"
-          style={{position:"fixed",left:20,bottom:24,zIndex:950,cursor:"pointer",background:"var(--accent)",color:"var(--black)",
-            padding:"12px 18px",borderRadius:30,fontWeight:700,fontSize:14,boxShadow:"0 4px 20px rgba(62,201,201,0.45)",display:"flex",alignItems:"center",gap:8}}>
-          ▶ {offerSession.time} session · {offerSession.clientIds.length} client{offerSession.clientIds.length !== 1 ? "s" : ""}
-          <span style={{opacity:0.7,fontWeight:600}}>{timeToMinutes(offerSession.time) > (new Date().getHours()*60 + new Date().getMinutes()) ? "— Open early" : "— In progress, open"}</span>
+      {!sessionView && !POPOUT_SESSION && (
+        <div className="session-pill" style={{position:"fixed",left:20,bottom:24,zIndex:950,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+          {offerSession && (
+            <div onClick={() => setSessionView({ id: offerSession.id, mode: "plan" })}
+              style={{cursor:"pointer",background:"var(--accent)",color:"var(--black)",
+                padding:"12px 18px",borderRadius:30,fontWeight:700,fontSize:14,boxShadow:"0 4px 20px rgba(62,201,201,0.45)",display:"flex",alignItems:"center",gap:8}}>
+              ▶ {offerSession.time} session · {offerSession.clientIds.length} client{offerSession.clientIds.length !== 1 ? "s" : ""}
+              <span style={{opacity:0.7,fontWeight:600}}>{timeToMinutes(offerSession.time) > (new Date().getHours()*60 + new Date().getMinutes()) ? "— Open early" : "— In progress, open"}</span>
+            </div>
+          )}
+          <button type="button" onClick={() => setPickerOpen(true)} title="Open any group, any day and time"
+            style={{cursor:"pointer",background:"var(--charcoal)",color:"var(--accent)",border:"1px solid var(--accent)",fontFamily:"inherit",minHeight:0,
+              padding:"10px 16px",borderRadius:30,fontWeight:700,fontSize:13,boxShadow:"0 4px 16px rgba(0,0,0,0.4)"}}>🗓 Open a session</button>
         </div>
       )}
       {viewedSession && (
-        <SessionMode key={viewedSession.id} session={viewedSession} clients={clients} sessions={sessions} library={library} weekPlans={weekPlans} currentWeekIdx={currentWeekIdx} mode={sessionView.mode}
+        <SessionMode key={viewedSession.id} session={viewedSession} clients={clients} sessions={sessions} library={library} weekPlans={weekPlans} currentWeekIdx={weekIdxFor(viewedSession.date)} mode={sessionView.mode}
+          onChangeSession={() => setPickerOpen(true)}
           onClose={() => { if (sessionView.mode === "review") reviewLater.current.add(sessionView.id); if (POPOUT_SESSION && sessionView.mode !== "review") { window.close(); return; } setSessionView(null); }}
           onReviewed={(id) => markReviewed(id)}
           popout={!!POPOUT_SESSION} onPopOut={() => popOut(viewedSession.id)} />
@@ -1742,9 +1759,16 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
               return next ? <button className="btn-primary" style={{width:"auto",padding:"12px 24px"}} onClick={() => setSessionView({ id: next.id, mode: "plan" })}>Open the {next.time} session now</button>
                 : <div style={{color:"var(--muted)",fontSize:13}}>No more sessions today.</div>;
             })()}
-            <div style={{marginTop:14}}><button className="btn-secondary" onClick={() => window.close()}>Close window</button></div>
+            <div style={{marginTop:14,display:"flex",gap:8,justifyContent:"center"}}>
+              <button className="btn-secondary" onClick={() => setPickerOpen(true)}>🗓 Open another session</button>
+              <button className="btn-secondary" onClick={() => window.close()}>Close window</button>
+            </div>
           </div>
         </div>
+      )}
+      {pickerOpen && (
+        <SessionPicker sessions={sessions} clients={clients} weekIdxFor={weekIdxFor} currentId={sessionView?.id}
+          onPick={openSession} onClose={() => setPickerOpen(false)} />
       )}
       <AIAgent clients={clients} sessions={sessions} setSessions={setSessions} library={library} onReminder={setReminder} recurringReminders={recurringReminders} setRecurringReminders={setRecurringReminders} customInstructions={agentInstructions} setCustomInstructions={setAgentInstructions} savedWorkouts={savedWorkouts} assignedWorkouts={assignedWorkouts} setAssignedWorkouts={setAssignedWorkouts} />
       {reminder && (
@@ -1825,7 +1849,7 @@ function ClientSearchInput({ clients, excludeIds, onSelect, date, time, isAvaila
 }
 
 
-function TrainerSchedule({ clients, sessions, setSessions, saveSessions, scheduleNotes, saveScheduleNotes }) {
+function TrainerSchedule({ clients, sessions, setSessions, saveSessions, scheduleNotes, saveScheduleNotes, onOpenSession }) {
   const today = new Date();
   const [viewYear, setViewYear] = useState(today.getFullYear());
   const [viewMonth, setViewMonth] = useState(today.getMonth());
@@ -2485,6 +2509,10 @@ function TrainerSchedule({ clients, sessions, setSessions, saveSessions, schedul
             </div>
             <div className="modal-footer">
               {modal !== "add" && <button className="btn-secondary" style={{color:"var(--red)",borderColor:"var(--red)"}} onClick={del}>Delete</button>}
+              {modal !== "add" && onOpenSession && (modal.clientIds || []).length > 0 && (
+                <button className="btn-secondary" style={{color:"var(--accent)",borderColor:"var(--accent)"}} title="Open the session screen for this group"
+                  onClick={()=>confirmClose(()=>{ const id = modal.id; setModal(null); onOpenSession(id); })}>▶ Session screen</button>
+              )}
               <button className="btn-secondary" onClick={()=>confirmClose(()=>setModal(null))}>Cancel</button>
               <button className="btn-primary" style={{width:"auto",padding:"10px 24px",fontSize:15}} onClick={save}>Save</button>
             </div>
@@ -3757,9 +3785,62 @@ function ExercisePicker({ library, onPick, placeholder = "+ Add exercise…", ex
   );
 }
 
-function SessionMode({ session, clients, sessions, library, weekPlans, currentWeekIdx, mode, onClose, onReviewed, popout = false, onPopOut }) {
+// Pick any group (session) on any day and open its session screen
+const addDaysISO = (iso, n) => { const d = new Date(iso + "T12:00:00"); d.setDate(d.getDate() + n); return dateKeyOf(d); };
+function SessionPicker({ sessions, clients, weekIdxFor, currentId, onPick, onClose }) {
+  const [day, setDay] = useState(() => (sessions.find(s => s.id === currentId)?.date) || todayISO());
+  const today = todayISO();
+  const nameOf = (id) => clients.find(c => c.id === id)?.name || "Unknown client";
+  const list = sessions.filter(s => s.date === day && s.time && (s.clientIds || []).length > 0)
+    .sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
+  const label = new Date(day + "T12:00:00").toLocaleDateString("en-CA", { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+  const when = day === today ? "Today" : day === addDaysISO(today, 1) ? "Tomorrow" : day === addDaysISO(today, -1) ? "Yesterday" : "";
+  const arrow = { padding:"8px 12px", minHeight:0 };
+  return (
+    <div onClick={e => e.target === e.currentTarget && onClose()} style={{position:"fixed",inset:0,zIndex:2100,background:"rgba(0,0,0,0.65)",display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
+      <div role="dialog" aria-label="Open a session" style={{background:"var(--panel)",border:"1px solid var(--border)",borderRadius:10,width:"100%",maxWidth:460,maxHeight:"85vh",display:"flex",flexDirection:"column",boxShadow:"0 8px 40px rgba(0,0,0,0.5)"}}>
+        <div style={{display:"flex",alignItems:"center",padding:"14px 16px",borderBottom:"1px solid var(--border)"}}>
+          <div className="bebas" style={{flex:1,fontSize:22,color:"var(--text)",letterSpacing:1}}>OPEN A SESSION</div>
+          <button className="modal-close" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+        <div style={{padding:"12px 16px",borderBottom:"1px solid var(--border)"}}>
+          <div style={{display:"flex",gap:6,alignItems:"center"}}>
+            <button className="btn-secondary" style={arrow} aria-label="Previous day" onClick={() => setDay(d => addDaysISO(d, -1))}>◀</button>
+            <input type="date" value={day} onChange={e => e.target.value && setDay(e.target.value)}
+              style={{flex:1,padding:"8px 10px",fontSize:14,background:"var(--charcoal)",border:"1px solid var(--border)",borderRadius:4,color:"var(--text)",colorScheme:"dark"}} />
+            <button className="btn-secondary" style={arrow} aria-label="Next day" onClick={() => setDay(d => addDaysISO(d, 1))}>▶</button>
+            {day !== today && <button className="btn-secondary" style={arrow} onClick={() => setDay(today)}>Today</button>}
+          </div>
+          <div style={{fontSize:12,color:"var(--muted)",marginTop:6}}>{when ? when + " · " : ""}{label} · Week {weekIdxFor(day) + 1} of your plan</div>
+        </div>
+        <div style={{overflowY:"auto",padding:"10px 16px 16px",display:"flex",flexDirection:"column",gap:6}}>
+          {list.length === 0 && <div style={{color:"var(--muted)",fontSize:13,padding:"14px 0",textAlign:"center"}}>No sessions with clients on this day.</div>}
+          {list.map(s => {
+            const names = s.clientIds.map(nameOf);
+            const isOpen = s.id === currentId;
+            return (
+              <button key={s.id} type="button" onClick={() => onPick(s.id)}
+                style={{display:"flex",alignItems:"center",gap:10,textAlign:"left",width:"100%",padding:"10px 12px",borderRadius:6,cursor:"pointer",fontFamily:"inherit",minHeight:0,
+                  background: isOpen ? "#3ec9c91a" : "var(--charcoal)",border:`1px solid ${isOpen ? "var(--accent)" : "var(--border)"}`,color:"var(--text)"}}>
+                <div style={{width:72,flexShrink:0,fontWeight:700,fontSize:14,color:"var(--accent)"}}>{s.time}</div>
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontSize:13,fontWeight:600}}>{names.length} client{names.length !== 1 ? "s" : ""}{isOpen ? " · open now" : ""}</div>
+                  <div style={{fontSize:11,color:"var(--muted)",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{names.join(", ")}</div>
+                </div>
+                <span style={{fontSize:12,fontWeight:700,color:"var(--accent)",flexShrink:0}}>Open ▶</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SessionMode({ session, clients, sessions, library, weekPlans, currentWeekIdx, mode, onClose, onReviewed, popout = false, onPopOut, onChangeSession }) {
   const group = clients.filter(c => (session.clientIds || []).includes(c.id));
   const date = session.date;
+  const future = date > todayISO(); // planning ahead: exercises can be chosen, but only ticked on the day
   const idsParam = group.map(c => encodeURIComponent(c.id)).join(",");
   const groups = Object.keys(library || {});
   const weekPlan = (weekPlans && weekPlans[currentWeekIdx]) || [];
@@ -3879,6 +3960,7 @@ function SessionMode({ session, clients, sessions, library, weekPlans, currentWe
 
   // Tick = done (saved to history with the date). Untick = not done.
   const toggleDone = async (clientId, ex) => {
+    if (future) return;
     const done = doneRow(clientId, ex);
     setBusy(true);
     if (done) {
@@ -3943,10 +4025,10 @@ function SessionMode({ session, clients, sessions, library, weekPlans, currentWe
     const last = lastDone[c.id]?.[ex];
     const full = last ? `Last done ${agoLabel(last.date, date)} (${new Date(last.date + "T12:00:00").toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" })})` : "Never done before";
     return (
-      <label key={ex} title={full} style={{display:"flex",alignItems:"center",gap:6,borderRadius:4,padding:"3px 6px",cursor:"pointer",
+      <label key={ex} title={future ? full + " · you can tick it on the day" : full} style={{display:"flex",alignItems:"center",gap:6,borderRadius:4,padding:"3px 6px",cursor: future ? "default" : "pointer",
         background: done ? "#22c55e14" : "var(--charcoal)",border:`1px solid ${done ? "var(--green)" : "var(--border)"}`}}>
-        <input type="checkbox" checked={!!done} onChange={() => toggleDone(c.id, ex)}
-          style={{width:14,height:14,minHeight:0,flexShrink:0,margin:0,accentColor:"var(--green)",cursor:"pointer"}} />
+        <input type="checkbox" checked={!!done} disabled={future} onChange={() => toggleDone(c.id, ex)}
+          style={{width:14,height:14,minHeight:0,flexShrink:0,margin:0,accentColor:"var(--green)",cursor: future ? "default" : "pointer",opacity: future ? 0.4 : 1}} />
         <span style={{flex:1,minWidth:0,fontSize:11.5,lineHeight:1.3,fontWeight:500,color: done ? "var(--green)" : "var(--text)"}}>{ex}</span>
         <span style={{fontSize:10,fontWeight:600,flexShrink:0,color: last ? "var(--muted)" : "var(--accent)"}}>{last ? agoShort(last.date, date) : "New"}</span>
         {planned && <span onClick={(e) => { e.preventDefault(); removePlanned(planned); }} title="Remove from today" style={{cursor:"pointer",color:"var(--muted)",fontSize:10,padding:"0 2px",flexShrink:0}}>✕</span>}
@@ -3991,7 +4073,7 @@ function SessionMode({ session, clients, sessions, library, weekPlans, currentWe
         <div style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
           <div style={{flex:1,minWidth:200}}>
             <div className="bebas" style={{fontSize:20,color:"var(--text)",letterSpacing:1,lineHeight:1.1}}>{session.time} SESSION · {dayLabel}</div>
-            <div style={{fontSize:12,color:"var(--muted)"}}>Week {currentWeekIdx + 1} of your 6-week plan · {group.length} client{group.length !== 1 ? "s" : ""} · ticks are saved to each client's history{busy ? " · saving…" : ""}</div>
+            <div style={{fontSize:12,color:"var(--muted)"}}>Week {currentWeekIdx + 1} of your 6-week plan · {group.length} client{group.length !== 1 ? "s" : ""} · {future ? <span style={{color:"#f59e0b"}}>planning ahead — exercises you add are ready on the day, ticking opens on the day</span> : "ticks are saved to each client's history"}{busy ? " · saving…" : ""}</div>
           </div>
           <div style={{display:"flex",gap:4,alignItems:"center"}}>
             <span style={{fontSize:11,color:"var(--muted)"}}>Order:</span>
@@ -4003,6 +4085,9 @@ function SessionMode({ session, clients, sessions, library, weekPlans, currentWe
             <button type="button" style={{...chip(layout === "grid"),minHeight:0,fontFamily:"inherit"}} onClick={() => setLayout("grid")}>Grid</button>
             <button type="button" style={{...chip(layout === "columns"),minHeight:0,fontFamily:"inherit"}} onClick={() => setLayout("columns")}>Side by side</button>
           </div>
+          {onChangeSession && !review && (
+            <button className="btn-secondary" style={{padding:"8px 12px"}} title="Open another group, any day and time" onClick={onChangeSession}>🗓 Other session</button>
+          )}
           {!popout && onPopOut && (
             <button className="btn-secondary" style={{padding:"8px 12px"}} title="Open this session in its own window, to put on a second screen" onClick={onPopOut}>⧉ Pop out</button>
           )}
