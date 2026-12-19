@@ -662,6 +662,11 @@ const GlobalStyle = () => (
       .blu-bubble {
         bottom: 72px !important;
       }
+      .session-pill {
+        bottom: 72px !important;
+        left: 12px !important;
+        font-size: 12px !important;
+      }
       .blu-panel {
         bottom: 132px !important;
         width: calc(100vw - 32px) !important;
@@ -1530,13 +1535,14 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
   const [recurringReminders, setRecurringReminders, hydrateReminders, remindersRef, remindersReady] = useSyncedSetting("recurring_reminders", "ml_recurring_reminders", []);
   const [hiddenBlocks, setHiddenBlocks, hydrateHiddenBlocks, hiddenRef, hiddenReady] = useSyncedSetting("hidden_blocks", "ml_hidden_blocks", {});
   const [agentInstructions, setAgentInstructions, hydrateInstructions, instructionsRef, instructionsReady] = useSyncedSetting("agent_instructions", "ml_agent_instructions", "");
+  const [, setReviewedSessions, hydrateReviewed, reviewedRef, reviewedReady] = useSyncedSetting("reviewed_sessions", "ml_reviewed_sessions", {});
 
   // Waitlist and notes: null until loaded, so nothing can be saved over the real values
   const [waitlist, setWaitlist] = useState(null);
   const [scheduleNotes, setScheduleNotes] = useState(null);
 
   useEffect(() => loadSettingsWithRetry(
-    ["recurring_reminders", "hidden_blocks", "agent_instructions", "waitlist", "schedule_notes"],
+    ["recurring_reminders", "hidden_blocks", "agent_instructions", "waitlist", "schedule_notes", "reviewed_sessions"],
     (remote) => {
       const sync = (key, ref, hydrate, markReady, set) => {
         if (remote[key] !== undefined) hydrate(remote[key]);
@@ -1545,10 +1551,95 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
       sync("recurring_reminders", remindersRef, hydrateReminders, remindersReady, setRecurringReminders);
       sync("hidden_blocks", hiddenRef, hydrateHiddenBlocks, hiddenReady, setHiddenBlocks);
       sync("agent_instructions", instructionsRef, hydrateInstructions, instructionsReady, setAgentInstructions);
+      if (isPlainObj(remote.reviewed_sessions)) hydrateReviewed(remote.reviewed_sessions); else reviewedReady();
+      setReviewedLoaded(true);
       setWaitlist(Array.isArray(remote.waitlist) ? remote.waitlist : []);
       setScheduleNotes(remote.schedule_notes == null ? "" : String(remote.schedule_notes));
     }
   ), []);
+
+  // ── Session screen: opens by itself when a session starts, and asks for a review when it ends ──
+  const [sessionView, setSessionView] = useState(() => POPOUT_SESSION ? { id: POPOUT_SESSION, mode: "plan" } : null); // { id, mode: "plan" | "review" }
+  // While a pop-out window is open, it handles sessions; this window stays out of the way
+  const popoutAliveAt = useRef(0);
+  const popoutOpen = () => !POPOUT_SESSION && Date.now() - popoutAliveAt.current < 30000;
+  useEffect(() => {
+    if (!sessionChannel) return;
+    const onMsg = (e) => { if (e.data?.type === "popout-alive") popoutAliveAt.current = Date.now(); };
+    sessionChannel.addEventListener("message", onMsg);
+    let t;
+    if (POPOUT_SESSION) { const beat = () => sessionChannel.postMessage({ type: "popout-alive" }); beat(); t = setInterval(beat, 10000); }
+    return () => { sessionChannel.removeEventListener("message", onMsg); clearInterval(t); };
+  }, []);
+  const popOut = (id) => {
+    const url = window.location.origin + window.location.pathname + "?session=" + encodeURIComponent(id);
+    const w = window.open(url, "ml-session-window", "popup,width=1600,height=900");
+    if (!w) { alert("Your browser blocked the new window. Allow pop-ups for this site, then press Pop out again."); return; }
+    autoOpened.current.add(id);
+    popoutAliveAt.current = Date.now();
+    setSessionView(null);
+  };
+  const [reviewedLoaded, setReviewedLoaded] = useState(false); // don't ask about a session before knowing it was already reviewed
+  const [, setClockTick] = useState(0);
+  const autoOpened = useRef(new Set());      // sessions already opened automatically (this page load)
+  const reviewLater = useRef(new Set());     // reviews put off with "Later" (asks again next time the app opens)
+  const sessionHasEntries = useRef({});      // sessionId → whether any exercises were entered
+  useEffect(() => {
+    const check = async () => {
+      setClockTick(t => t + 1);
+      if (popoutOpen()) return; // the pop-out window is in charge
+      const now = new Date();
+      const mins = now.getHours() * 60 + now.getMinutes();
+      const today = todayISO();
+      const todays = sessions.filter(s => s.date === today && s.time && s.clientIds.length > 0);
+      // 1) A session just ended → ask whether everything was done (only if exercises were entered)
+      for (const s of (reviewedLoaded ? todays : [])) {
+        const end = timeToMinutes(s.time) + 60;
+        if (mins < end || mins > end + 12 * 60) continue;
+        if ((reviewedRef.current || {})[s.id] || reviewLater.current.has(s.id)) continue;
+        if (sessionHasEntries.current[s.id] === undefined) {
+          const ids = s.clientIds.map(encodeURIComponent).join(",");
+          const r = await sbFetch(`progress_history?select=id&clientId=in.(${ids})&date=eq.${today}&limit=1`);
+          if (r === null) continue;
+          sessionHasEntries.current[s.id] = r.length > 0;
+        }
+        if (!sessionHasEntries.current[s.id]) continue;
+        setSessionView(v => (!v || v.id === s.id) ? { id: s.id, mode: "review" } : v);
+        return;
+      }
+      // 2) A session is starting → open it, once
+      for (const s of todays) {
+        const start = timeToMinutes(s.time);
+        if (mins >= start && mins < start + 60 && !autoOpened.current.has(s.id)) {
+          autoOpened.current.add(s.id);
+          setSessionView(v => v || { id: s.id, mode: "plan" });
+          return;
+        }
+      }
+    };
+    check();
+    const t = setInterval(check, 20000);
+    return () => clearInterval(t);
+  }, [sessions, reviewedLoaded]);
+  const markReviewed = (id) => {
+    const keepFrom = dateKeyOf(new Date(Date.now() - 30 * 86400000));
+    setReviewedSessions(prev => {
+      const next = {};
+      Object.entries(prev || {}).forEach(([k, d]) => { if (d >= keepFrom) next[k] = d; });
+      next[id] = todayISO();
+      return next;
+    });
+  };
+  // The session to offer with a button: starting within 30 minutes, or in progress
+  const offerSession = (() => {
+    if (sessionView) return null;
+    if (POPOUT_SESSION || popoutOpen()) return null;
+    const now = new Date(); const mins = now.getHours() * 60 + now.getMinutes();
+    return sessions.filter(s => s.date === todayISO() && s.time && s.clientIds.length > 0)
+      .sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time))
+      .find(s => { const st = timeToMinutes(s.time); return mins >= st - 30 && mins < st + 60; }) || null;
+  })();
+  const viewedSession = sessionView ? sessions.find(s => s.id === sessionView.id) : null;
 
   // Check recurring reminders (every 20s so a minute is never skipped; each fires once per day)
   const firedRef = useRef({});
@@ -1625,6 +1716,36 @@ function TrainerApp({ user, clients, sessions, setSessions, saveClients, saveSes
         <div style={{display:tab==="blufaq"?"":"none"}}><TrainerBluFAQ bluFAQ={bluFAQ} setBluFAQ={setBluFAQ} /></div>
         <div style={{display:tab==="workoutgen"?"":"none"}}><WorkoutGenerator library={library} clients={clients} savedWorkouts={savedWorkouts} setSavedWorkouts={setSavedWorkouts} /></div>
       </div>
+      {offerSession && (
+        <div onClick={() => setSessionView({ id: offerSession.id, mode: "plan" })} className="session-pill"
+          style={{position:"fixed",left:20,bottom:24,zIndex:950,cursor:"pointer",background:"var(--accent)",color:"var(--black)",
+            padding:"12px 18px",borderRadius:30,fontWeight:700,fontSize:14,boxShadow:"0 4px 20px rgba(62,201,201,0.45)",display:"flex",alignItems:"center",gap:8}}>
+          ▶ {offerSession.time} session · {offerSession.clientIds.length} client{offerSession.clientIds.length !== 1 ? "s" : ""}
+          <span style={{opacity:0.7,fontWeight:600}}>{timeToMinutes(offerSession.time) > (new Date().getHours()*60 + new Date().getMinutes()) ? "— Open early" : "— In progress, open"}</span>
+        </div>
+      )}
+      {viewedSession && (
+        <SessionMode key={viewedSession.id} session={viewedSession} clients={clients} sessions={sessions} library={library} weekPlans={weekPlans} currentWeekIdx={currentWeekIdx} mode={sessionView.mode}
+          onClose={() => { if (sessionView.mode === "review") reviewLater.current.add(sessionView.id); if (POPOUT_SESSION && sessionView.mode !== "review") { window.close(); return; } setSessionView(null); }}
+          onReviewed={(id) => markReviewed(id)}
+          popout={!!POPOUT_SESSION} onPopOut={() => popOut(viewedSession.id)} />
+      )}
+      {POPOUT_SESSION && !viewedSession && (
+        <div style={{position:"fixed",inset:0,zIndex:1500,background:"var(--black)",display:"flex",alignItems:"center",justifyContent:"center",textAlign:"center",padding:20}}>
+          <div>
+            <div className="bebas" style={{fontSize:32,color:"var(--text)",letterSpacing:1}}>SESSION WINDOW</div>
+            <div style={{color:"var(--muted)",fontSize:14,margin:"8px 0 18px"}}>Waiting for the next session — it will open here by itself.</div>
+            {(() => {
+              const now = new Date(); const mins = now.getHours() * 60 + now.getMinutes();
+              const next = sessions.filter(s => s.date === todayISO() && s.time && s.clientIds.length > 0 && timeToMinutes(s.time) + 60 > mins)
+                .sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time))[0];
+              return next ? <button className="btn-primary" style={{width:"auto",padding:"12px 24px"}} onClick={() => setSessionView({ id: next.id, mode: "plan" })}>Open the {next.time} session now</button>
+                : <div style={{color:"var(--muted)",fontSize:13}}>No more sessions today.</div>;
+            })()}
+            <div style={{marginTop:14}}><button className="btn-secondary" onClick={() => window.close()}>Close window</button></div>
+          </div>
+        </div>
+      )}
       <AIAgent clients={clients} sessions={sessions} setSessions={setSessions} library={library} onReminder={setReminder} recurringReminders={recurringReminders} setRecurringReminders={setRecurringReminders} customInstructions={agentInstructions} setCustomInstructions={setAgentInstructions} savedWorkouts={savedWorkouts} assignedWorkouts={assignedWorkouts} setAssignedWorkouts={setAssignedWorkouts} />
       {reminder && (
         <div onClick={()=>setReminder(null)} style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.6)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:2000}}>
@@ -3595,6 +3716,401 @@ function TrainerAvailability({ clients, sessions, saveSessions, saveClients, hid
 }
 
 
+// ─── Session screen ───────────────────────────────────────────────────────────
+// A pop-out window opens the app with ?session=<id> and shows only that session (for a second screen).
+const POPOUT_SESSION = (() => { try { return new URLSearchParams(window.location.search).get("session"); } catch { return null; } })();
+// Windows of the app in the same browser tell each other when a session changes, so both stay up to date
+const sessionChannel = (() => { try { return typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ml-session") : null; } catch { return null; } })();
+const SESSION_LAYOUT_KEY = "ml_session_layout";
+// Opens with every client booked in a session side by side. Each exercise added here is saved
+// straight into that client's history under the session's date. In "review" mode (after the
+// session ends) each exercise gets a "done" tick so the trainer can confirm what happened.
+
+function ExercisePicker({ library, onPick, placeholder = "+ Add exercise…", exclude = [], compact = false }) {
+  const [q, setQ] = useState("");
+  const [open, setOpen] = useState(false);
+  const all = Object.entries(library || {}).flatMap(([group, exs]) => exs.filter(e => !e.startsWith("—")).map(e => ({ name: e, group })));
+  const query = q.trim().toLowerCase();
+  const matches = query ? all.filter(x => x.name.toLowerCase().includes(query) && !exclude.includes(x.name)).slice(0, 8) : [];
+  const exact = all.some(x => x.name.toLowerCase() === query);
+  const pick = (name) => { onPick(name); setQ(""); setOpen(false); };
+  return (
+    <div style={{position:"relative"}}>
+      <input value={q} placeholder={placeholder}
+        onChange={e => { setQ(e.target.value); setOpen(true); }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setTimeout(() => setOpen(false), 150)}
+        onKeyDown={e => { if (e.key === "Enter" && query) pick(matches[0] ? matches[0].name : q.trim()); }}
+        style={{width:"100%",padding: compact ? "4px 7px" : "8px 10px",fontSize: compact ? 11 : 13,background:"var(--charcoal)",border:"1px solid var(--border)",borderRadius:4,color:"var(--text)",outline:"none",boxSizing:"border-box"}} />
+      {open && query && (
+        <div style={{position:"absolute",top:"100%",left:0,right:0,marginTop:2,background:"var(--charcoal)",border:"1px solid var(--accent)",borderRadius:4,zIndex:50,maxHeight:240,overflowY:"auto",boxShadow:"0 8px 24px rgba(0,0,0,0.5)"}}>
+          {matches.map(m => (
+            <div key={m.group + m.name} onMouseDown={() => pick(m.name)}
+              style={{padding:"8px 10px",fontSize:13,cursor:"pointer",borderBottom:"1px solid var(--border)",display:"flex",justifyContent:"space-between",gap:8}}>
+              <span>{m.name}</span><span style={{fontSize:10,color:"var(--muted)"}}>{m.group}</span>
+            </div>
+          ))}
+          {!exact && <div onMouseDown={() => pick(q.trim())} style={{padding:"8px 10px",fontSize:12,cursor:"pointer",color:"var(--accent)"}}>+ Add "{q.trim()}"</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SessionMode({ session, clients, sessions, library, weekPlans, currentWeekIdx, mode, onClose, onReviewed, popout = false, onPopOut }) {
+  const group = clients.filter(c => (session.clientIds || []).includes(c.id));
+  const date = session.date;
+  const idsParam = group.map(c => encodeURIComponent(c.id)).join(",");
+  const groups = Object.keys(library || {});
+  const weekPlan = (weekPlans && weekPlans[currentWeekIdx]) || [];
+  const groupOf = {}; // exercise → its muscle group
+  Object.entries(library || {}).forEach(([g, exs]) => exs.forEach(e => { if (!e.startsWith("—") && !groupOf[e]) groupOf[e] = g; }));
+
+  const [rows, setRows] = useState(null);       // this session's rows (all clients, this date): done, planned and focus
+  const [lastDone, setLastDone] = useState({}); // clientId → { exercise: most recent earlier entry }
+  const [draft, setDraft] = useState({});       // rowId → { sets, reps, weight } being typed
+  const [expanded, setExpanded] = useState({}); // "clientId|group" → show more than 6 for that group
+  const PER_GROUP = 6;
+  const [suggest, setSuggest] = useState({});   // clientId → current 🎲 suggestion
+  const MIN_DAYS_SINCE = 14;                    // 🎲 only suggests exercises not done in the last 2 weeks
+  const [order, setOrder] = useState("plan");   // "plan" | "oldest"
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // "grid" = cards in rows; "columns" = one tall column per client, side by side (best on a wide second screen)
+  const [layout, setLayoutRaw] = useState(() => { if (popout) return "columns"; try { return localStorage.getItem(SESSION_LAYOUT_KEY) || "grid"; } catch { return "grid"; } });
+  const setLayout = (v) => { setLayoutRaw(v); if (!popout) { try { localStorage.setItem(SESSION_LAYOUT_KEY, v); } catch {} } };
+
+  // Tell other windows something changed; pick up their changes (and check every 15s as a backup)
+  const announce = () => { try { sessionChannel?.postMessage({ type: "changed", id: session.id }); } catch {} };
+  useEffect(() => {
+    const onMsg = (e) => { if (e.data?.type === "changed" && e.data.id === session.id) reload(); };
+    sessionChannel?.addEventListener("message", onMsg);
+    const t = setInterval(() => { if (!document.activeElement || document.activeElement.tagName !== "INPUT") reload(); }, 15000);
+    return () => { sessionChannel?.removeEventListener("message", onMsg); clearInterval(t); };
+  }, [session.id]);
+
+  const reload = async () => {
+    const r = await sbFetch(`progress_history?select=*&clientId=in.(${idsParam})&date=eq.${date}&order=id.asc`);
+    if (r === null) { setError("Couldn't load this session — check your connection."); return null; }
+    setError(""); setRows(r); return r;
+  };
+  useEffect(() => {
+    if (!group.length) { setRows([]); return; }
+    reload();
+    sbFetch(`progress_history?select=clientId,exercise,date,sets,reps,weight&clientId=in.(${idsParam})&order=id.desc`).then(r => {
+      if (!r) return;
+      const m = {};
+      r.forEach(x => {
+        if (!x.date || x.date >= date || isMetaEntry(x.exercise)) return;
+        m[x.clientId] = m[x.clientId] || {};
+        const prev = m[x.clientId][x.exercise];
+        if (!prev || x.date > prev.date) m[x.clientId][x.exercise] = x;
+      });
+      setLastDone(m);
+    });
+  }, [session.id]);
+
+  const mine = (clientId) => (rows || []).filter(r => r.clientId === clientId);
+  const focusFor = (clientId) => (mine(clientId).find(r => (r.exercise || "").startsWith(FOCUS_PREFIX))?.exercise || "").slice(FOCUS_PREFIX.length);
+  const doneRow = (clientId, ex) => mine(clientId).find(r => r.exercise === ex);
+  const planRow = (clientId, ex) => mine(clientId).find(r => r.exercise === PLAN_PREFIX + ex);
+
+  // The checklist for one client: this week's exercises for each focus group (up to 6 per group),
+  // then anything else ticked or added today
+  const listFor = (c) => {
+    const sel = focusGroups(focusFor(c.id), library);
+    const when = (e) => lastDone[c.id]?.[e]?.date || "0000"; // never done → first
+    const sortIt = (list) => order === "oldest" ? [...list].sort((a, b) => (when(a) < when(b) ? -1 : when(a) > when(b) ? 1 : 0)) : list;
+    const todays = mine(c.id).filter(r => !isMetaEntry(r.exercise) || isPlanRow(r)).map(r => isPlanRow(r) ? r.exercise.slice(PLAN_PREFIX.length) : r.exercise);
+    const shown = new Set();
+    const sections = sel.map(g => {
+      const all = sortIt(weekPlan.filter(e => groupOf[e] === g));
+      const open = expanded[c.id + "|" + g];
+      const items = all.filter((e, i) => open || i < PER_GROUP || todays.includes(e)); // ticked/added ones always show
+      // Exercises added today from outside the week's list (e.g. a kept 🎲 suggestion) go under their own group
+      const added = todays.filter(e => groupOf[e] === g && !all.includes(e)).filter((e, i, arr) => arr.indexOf(e) === i);
+      [...items, ...added].forEach(e => shown.add(e));
+      return { group: g, items: [...items, ...added], total: all.length, hidden: all.length - items.length, open };
+    });
+    const extras = todays.filter(e => !shown.has(e)).filter((e, i, arr) => arr.indexOf(e) === i);
+    return { sel, sections, extras };
+  };
+
+  // 🎲 A random exercise from outside this week's list, not done by this client in the last 2 weeks (or never)
+  const daysSince = (c, e) => {
+    const l = lastDone[c.id]?.[e];
+    return l ? Math.round((new Date(date + "T12:00:00") - new Date(l.date + "T12:00:00")) / 86400000) : Infinity;
+  };
+  // Two suggestions at a time. "anchor" = the muscle group whose 🎲 was pressed (or "card"), so they show right there.
+  const suggestRandom = (c, fromGroups, anchor, tried = []) => {
+    const todays = mine(c.id).map(r => isPlanRow(r) ? r.exercise.slice(PLAN_PREFIX.length) : r.exercise);
+    const pool = fromGroups.flatMap(g => (library[g] || []).filter(e => !e.startsWith("—")).map(e => ({ exercise: e, group: g })))
+      .filter(x => !weekPlan.includes(x.exercise) && !todays.includes(x.exercise) && !tried.includes(x.exercise) && daysSince(c, x.exercise) >= MIN_DAYS_SINCE);
+    const options = [];
+    while (options.length < 2 && pool.length) options.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+    setSuggest(p => ({ ...p, [c.id]: { options, groups: fromGroups, anchor, tried: [...tried, ...options.map(o => o.exercise)] } }));
+  };
+  const closeSuggestion = (c) => setSuggest(p => { const n = { ...p }; delete n[c.id]; return n; });
+  const keepSuggestion = async (c, exercise) => {
+    setSuggest(p => {
+      const s = p[c.id];
+      if (!s) return p;
+      const options = s.options.filter(o => o.exercise !== exercise);
+      const n = { ...p };
+      if (options.length) n[c.id] = { ...s, options }; else delete n[c.id];
+      return n;
+    });
+    await addPlanned([c.id], exercise);
+  };
+
+  const setFocusGroups = async (clientIds, selected) => {
+    setBusy(true);
+    const name = selected.length ? focusName(selected, library) : "";
+    for (const id of clientIds) {
+      for (const r of mine(id).filter(r => (r.exercise || "").startsWith(FOCUS_PREFIX))) await sbFetch(`progress_history?id=eq.${r.id}`, "DELETE");
+      if (name) await sbFetch("progress_history", "POST", [{ clientId: id, exercise: FOCUS_PREFIX + name, sets: "", reps: "", weight: "", date }], { Prefer: "return=minimal" });
+    }
+    await reload(); announce(); setBusy(false);
+  };
+  const toggleGroup = (c, g) => {
+    const cur = focusGroups(focusFor(c.id), library);
+    setFocusGroups([c.id], cur.includes(g) ? cur.filter(x => x !== g) : [...cur, g]);
+  };
+
+  // Tick = done (saved to history with the date). Untick = not done.
+  const toggleDone = async (clientId, ex) => {
+    const done = doneRow(clientId, ex);
+    setBusy(true);
+    if (done) {
+      if (hasNumbers(done) && !window.confirm(`Untick ${ex}? Its numbers (${fmtNumbers(done)}) will be removed.`)) { setBusy(false); return; }
+      await sbFetch(`progress_history?id=eq.${done.id}`, "DELETE");
+    } else {
+      const ok = await sbFetch("progress_history", "POST", [{ clientId, exercise: ex, sets: "", reps: "", weight: "", date }], { Prefer: "return=minimal" });
+      if (ok !== null) await clearPlanned(clientId, ex, date);
+    }
+    await reload(); announce(); setBusy(false);
+  };
+  // Extra exercises not in this week's list are added as "planned" until ticked
+  const addPlanned = async (clientIds, ex) => {
+    setBusy(true);
+    for (const id of clientIds) {
+      if (doneRow(id, ex) || planRow(id, ex)) continue;
+      await sbFetch("progress_history", "POST", [{ clientId: id, exercise: PLAN_PREFIX + ex, sets: "", reps: "", weight: "", date }], { Prefer: "return=minimal" });
+    }
+    await reload(); announce(); setBusy(false);
+  };
+  const removePlanned = async (row) => {
+    if ((await sbFetch(`progress_history?id=eq.${row.id}`, "DELETE")) !== null) { setRows(prev => prev.filter(r => r.id !== row.id)); announce(); }
+  };
+  const saveNumber = async (row, field) => {
+    const val = (draft[row.id]?.[field] ?? row[field] ?? "").trim();
+    if (val === (row[field] || "")) return;
+    setRows(prev => prev.map(r => r.id === row.id ? { ...r, [field]: val } : r));
+    if ((await sbFetch(`progress_history?id=eq.${row.id}`, "PATCH", { [field]: val })) === null) reload(); else announce();
+  };
+
+  const confirmReview = async () => {
+    setBusy(true);
+    for (const [id, vals] of Object.entries(draft)) {
+      const row = (rows || []).find(r => String(r.id) === String(id));
+      if (row) for (const f of ["sets", "reps", "weight"]) if (vals[f] !== undefined && vals[f].trim() !== (row[f] || "")) await sbFetch(`progress_history?id=eq.${row.id}`, "PATCH", { [f]: vals[f].trim() });
+    }
+    // Anything still only "planned" wasn't done: clear it
+    for (const r of (rows || []).filter(isPlanRow)) {
+      if ((await sbFetch(`progress_history?id=eq.${r.id}`, "DELETE")) === null) { setBusy(false); return; }
+    }
+    setBusy(false);
+    announce();
+    onReviewed(session.id);
+    onClose();
+  };
+
+  const review = mode === "review";
+  const dayLabel = new Date(date + "T12:00:00").toLocaleDateString("en-CA", { weekday: "long", month: "short", day: "numeric" });
+  const allIds = group.map(c => c.id);
+  const chip = (on) => ({ padding: "2px 7px", borderRadius: 12, fontSize: 10, fontWeight: 600, cursor: "pointer", userSelect: "none", whiteSpace: "nowrap",
+    border: `1px solid ${on ? "var(--accent)" : "var(--border)"}`, background: on ? "var(--accent)" : "transparent", color: on ? "var(--black)" : "var(--muted)" });
+  const numInput = (row, field, ph) => (
+    <input value={draft[row.id]?.[field] ?? row[field] ?? ""} placeholder={ph} inputMode={field === "reps" ? "text" : "decimal"}
+      onChange={e => setDraft(prev => ({ ...prev, [row.id]: { ...(prev[row.id] || {}), [field]: e.target.value } }))}
+      onBlur={() => saveNumber(row, field)}
+      onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+      style={{width:"100%",minWidth:0,padding:"4px 5px",fontSize:12,textAlign:"center",background:"var(--panel)",border:"1px solid var(--border)",borderRadius:3,color:"var(--text)",outline:"none",boxSizing:"border-box"}} />
+  );
+  const renderItem = (c, ex) => {
+    const done = doneRow(c.id, ex);
+    const planned = !done && planRow(c.id, ex);
+    const last = lastDone[c.id]?.[ex];
+    const full = last ? `Last done ${agoLabel(last.date, date)} (${new Date(last.date + "T12:00:00").toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" })})` : "Never done before";
+    return (
+      <label key={ex} title={full} style={{display:"flex",alignItems:"center",gap:6,borderRadius:4,padding:"3px 6px",cursor:"pointer",
+        background: done ? "#22c55e14" : "var(--charcoal)",border:`1px solid ${done ? "var(--green)" : "var(--border)"}`}}>
+        <input type="checkbox" checked={!!done} onChange={() => toggleDone(c.id, ex)}
+          style={{width:14,height:14,minHeight:0,flexShrink:0,margin:0,accentColor:"var(--green)",cursor:"pointer"}} />
+        <span style={{flex:1,minWidth:0,fontSize:11.5,lineHeight:1.3,fontWeight:500,color: done ? "var(--green)" : "var(--text)"}}>{ex}</span>
+        <span style={{fontSize:10,fontWeight:600,flexShrink:0,color: last ? "var(--muted)" : "var(--accent)"}}>{last ? agoShort(last.date, date) : "New"}</span>
+        {planned && <span onClick={(e) => { e.preventDefault(); removePlanned(planned); }} title="Remove from today" style={{cursor:"pointer",color:"var(--muted)",fontSize:10,padding:"0 2px",flexShrink:0}}>✕</span>}
+      </label>
+    );
+  };
+  const renderSuggestions = (c) => {
+    const s = suggest[c.id];
+    const scope = s.groups.length === 1 ? s.groups[0] + " " : "";
+    return (
+      <div style={{border:"1px solid var(--accent)",borderRadius:5,padding:"5px 7px",background:"#3ec9c912",margin:"2px 0 3px"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+          <span style={{fontSize:10,fontWeight:700,letterSpacing:1.5,textTransform:"uppercase",color:"var(--accent)"}}>🎲 {scope}ideas · not done in 2+ weeks</span>
+          <span onClick={() => closeSuggestion(c)} title="Close" style={{cursor:"pointer",color:"var(--muted)",fontSize:12,padding:"0 3px"}}>✕</span>
+        </div>
+        {s.options.length === 0 ? (
+          <div style={{fontSize:12,color:"var(--muted)"}}>No more {scope}exercises outside this week's list that {c.name.split(" ")[0]} hasn't done in the last 2 weeks.</div>
+        ) : s.options.map(o => {
+          const last = lastDone[c.id]?.[o.exercise];
+          return (
+            <div key={o.exercise} style={{display:"flex",alignItems:"center",gap:6,padding:"4px 0",borderTop:"1px solid var(--border)"}}>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:11.5,fontWeight:700,color:"var(--text)",lineHeight:1.3}}>{o.exercise}</div>
+                <div style={{fontSize:10,color:"var(--muted)"}}>{s.groups.length > 1 ? o.group + " · " : ""}{last ? `Last done ${agoLabel(last.date, date)}` : "Never done before"}</div>
+              </div>
+              <button className="btn-primary" style={{width:"auto",padding:"3px 10px",fontSize:11,minHeight:0,flexShrink:0,letterSpacing:1}} onClick={() => keepSuggestion(c, o.exercise)}>Keep</button>
+            </div>
+          );
+        })}
+        {s.options.length > 0 && (
+          <button className="btn-secondary" style={{width:"100%",marginTop:3,padding:"3px 8px",fontSize:11,minHeight:0}} onClick={() => suggestRandom(c, s.groups, s.anchor, s.tried)}>🎲 2 more</button>
+        )}
+      </div>
+    );
+  };
+  const everyoneSel = (() => { const s = group.map(c => focusFor(c.id)); return s.length && s.every(x => x === s[0]) ? focusGroups(s[0], library) : []; })();
+
+  return (
+    <div style={{position:"fixed",inset:0,zIndex:1500,background:"var(--black)",display:"flex",flexDirection:"column"}}>
+      {/* Header */}
+      <div style={{background:"var(--charcoal)",borderBottom:`2px solid ${review ? "#f59e0b" : "var(--accent)"}`,padding:"12px 20px",flexShrink:0}}>
+        <div style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
+          <div style={{flex:1,minWidth:200}}>
+            <div className="bebas" style={{fontSize:20,color:"var(--text)",letterSpacing:1,lineHeight:1.1}}>{session.time} SESSION · {dayLabel}</div>
+            <div style={{fontSize:12,color:"var(--muted)"}}>Week {currentWeekIdx + 1} of your 6-week plan · {group.length} client{group.length !== 1 ? "s" : ""} · ticks are saved to each client's history{busy ? " · saving…" : ""}</div>
+          </div>
+          <div style={{display:"flex",gap:4,alignItems:"center"}}>
+            <span style={{fontSize:11,color:"var(--muted)"}}>Order:</span>
+            <span style={chip(order === "plan")} onClick={() => setOrder("plan")}>Week plan</span>
+            <span style={chip(order === "oldest")} onClick={() => setOrder("oldest")}>Longest ago first</span>
+          </div>
+          <div style={{display:"flex",gap:4,alignItems:"center"}}>
+            <span style={{fontSize:11,color:"var(--muted)"}}>Layout:</span>
+            <button type="button" style={{...chip(layout === "grid"),minHeight:0,fontFamily:"inherit"}} onClick={() => setLayout("grid")}>Grid</button>
+            <button type="button" style={{...chip(layout === "columns"),minHeight:0,fontFamily:"inherit"}} onClick={() => setLayout("columns")}>Side by side</button>
+          </div>
+          {!popout && onPopOut && (
+            <button className="btn-secondary" style={{padding:"8px 12px"}} title="Open this session in its own window, to put on a second screen" onClick={onPopOut}>⧉ Pop out</button>
+          )}
+          {popout && (
+            <button className="btn-secondary" style={{padding:"8px 12px"}} onClick={() => { try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch {} }}>⛶ Full screen</button>
+          )}
+          {review ? (
+            <>
+              <button className="btn-secondary" style={{padding:"8px 14px"}} onClick={onClose}>Later</button>
+              <button className="btn-primary" style={{width:"auto",padding:"10px 22px",background:"#f59e0b"}} disabled={busy} onClick={confirmReview}>✓ Confirm &amp; finish</button>
+            </>
+          ) : (
+            <button className="btn-secondary" style={{padding:"8px 16px"}} onClick={onClose}>{popout ? "Close window" : "Close"}</button>
+          )}
+        </div>
+        {review ? (
+          <div style={{marginTop:10,padding:"10px 14px",borderRadius:6,background:"#f59e0b20",border:"1px solid #f59e0b",fontSize:13,color:"var(--text)"}}>
+            <strong>The session is over — were all the exercises done? Any changes?</strong> Tick anything you forgot, untick what wasn't done, then press <strong>Confirm</strong>.
+          </div>
+        ) : group.length > 1 && (
+          <div style={{display:"flex",gap:10,marginTop:10,flexWrap:"wrap",alignItems:"center"}}>
+            <div style={{display:"flex",gap:4,flexWrap:"wrap",alignItems:"center",flex:"2 1 360px"}}>
+              <span style={{fontSize:11,color:"var(--muted)",marginRight:2}}>Focus for everyone:</span>
+              {[...Object.keys(FOCUS_PRESETS), "Full body"].map(p => (
+                <span key={p} style={chip(everyoneSel.length > 0 && focusName(everyoneSel, library) === p)} onClick={() => setFocusGroups(allIds, focusGroups(p, library))}>{p}</span>
+              ))}
+              {groups.map(g => <span key={g} style={chip(everyoneSel.includes(g))} onClick={() => setFocusGroups(allIds, everyoneSel.includes(g) ? everyoneSel.filter(x => x !== g) : [...everyoneSel, g])}>{g}</span>)}
+            </div>
+            <div style={{flex:"1 1 220px"}}><ExercisePicker library={library} placeholder="+ Add an exercise for everyone…" onPick={(name) => addPlanned(allIds, name)} /></div>
+          </div>
+        )}
+        {error && <div className="error-msg" style={{marginTop:10,marginBottom:0}}>{error} <span style={{textDecoration:"underline",cursor:"pointer"}} onClick={reload}>Retry</span></div>}
+      </div>
+
+      {/* All clients side by side */}
+      <div style={layout === "columns"
+        ? {flex:1,minHeight:0,overflowX:"auto",overflowY:"hidden",padding:12}
+        : {flex:1,overflowY:"auto",padding:"16px 16px 120px"}}>
+        {rows === null && !error ? <div style={{color:"var(--muted)",textAlign:"center",padding:40}}>Loading…</div> : (
+          <div style={layout === "columns"
+            ? {display:"grid",gridTemplateColumns:`repeat(${Math.max(group.length, 1)},minmax(210px,1fr))`,gap:10,height:"100%",alignItems:"stretch"}
+            : {display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(300px,1fr))",gap:12,alignItems:"start"}}>
+            {group.map(c => {
+              const { sel, sections, extras } = listFor(c);
+              const doneCount = mine(c.id).filter(r => !isMetaEntry(r.exercise)).length;
+              const pkg = calcSessionsDone(c, sessions);
+              return (
+                <div key={c.id} style={{background:"var(--panel)",border:"1px solid var(--border)",borderRadius:8,
+                  ...(layout === "columns" ? {display:"flex",flexDirection:"column",minHeight:0,height:"100%"} : {})}}>
+                  <div style={{padding:"6px 8px",borderBottom:"1px solid var(--border)",display:"flex",alignItems:"center",gap:7}}>
+                    <div className="user-avatar" style={{width:22,height:22,fontSize:9}}>{c.name.split(" ").map(x => x[0]).join("")}</div>
+                    <div style={{flex:1,minWidth:0}}>
+                      <div style={{fontWeight:700,fontSize:13,color:"var(--text)",lineHeight:1.2}}>{c.name}</div>
+                      <div style={{fontSize:10,color:"var(--muted)"}}>{sel.length ? focusName(sel, library) : "No focus yet"}{c.sessionsTotal > 0 ? ` · Package ${pkg}/${c.sessionsTotal}` : ""}</div>
+                    </div>
+                    <span style={{fontSize:12,fontWeight:700,color: doneCount ? "var(--green)" : "var(--muted)"}}>{doneCount} ✓</span>
+                  </div>
+                  {/* Focus */}
+                  <div style={{padding:"5px 8px",display:"flex",gap:3,flexWrap:"wrap",borderBottom:"1px solid var(--border)"}}>
+                    {groups.map(g => <span key={g} style={chip(sel.includes(g))} onClick={() => toggleGroup(c, g)}>{g}</span>)}
+                  </div>
+                  {/* Checklist: this week's exercises, up to 6 per muscle group */}
+                  <div style={{padding:"5px 8px",display:"flex",flexDirection:"column",gap:3,
+                    ...(layout === "columns" ? {flex:1,minHeight:0,overflowY:"auto",paddingBottom:40} : {})}}>
+                    {!sel.length && extras.length === 0 && <div style={{fontSize:12,color:"var(--muted)",fontStyle:"italic",padding:"4px 0"}}>Pick a focus to see this week's exercises</div>}
+                    {sections.map(sec => (
+                      <Fragment key={sec.group}>
+                        <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginTop:4}}>
+                          <span style={{fontSize:10,fontWeight:700,letterSpacing:1.5,textTransform:"uppercase",color:"var(--accent)"}}>{sec.group}</span>
+                          <span style={{display:"flex",gap:8,alignItems:"baseline"}}>
+                            <span style={{fontSize:10,color:"var(--muted)"}}>{sec.total === 0 ? "" : sec.items.length < sec.total ? `${sec.items.length} of ${sec.total}` : `${sec.total}`}</span>
+                            <span onClick={() => suggestRandom(c, [sec.group], sec.group)} title={`Random ${sec.group} exercise not done in 2+ weeks`} style={{fontSize:11,cursor:"pointer",color:"var(--accent)",userSelect:"none"}}>🎲 Random</span>
+                          </span>
+                        </div>
+                        {sec.total === 0 && <div style={{fontSize:12,color:"var(--muted)",padding:"0 0 2px"}}>No {sec.group} exercises in Week {currentWeekIdx + 1}.</div>}
+                        {sec.items.map(ex => renderItem(c, ex))}
+                        {suggest[c.id]?.anchor === sec.group && renderSuggestions(c)}
+                        {(sec.hidden > 0 || sec.open) && sec.total > PER_GROUP && (
+                          <div onClick={() => setExpanded(p => ({ ...p, [c.id + "|" + sec.group]: !p[c.id + "|" + sec.group] }))} style={{fontSize:11,color:"var(--accent)",cursor:"pointer"}}>
+                            {sec.open ? "Show 6 only" : `+${sec.hidden} more this week`}
+                          </div>
+                        )}
+                      </Fragment>
+                    ))}
+                    {extras.length > 0 && (
+                      <>
+                        <div style={{fontSize:10,fontWeight:700,letterSpacing:1.5,textTransform:"uppercase",color:"var(--muted)",marginTop:4}}>Also today</div>
+                        {extras.map(ex => renderItem(c, ex))}
+                      </>
+                    )}
+                    {suggest[c.id] && !sections.some(sec => sec.group === suggest[c.id].anchor) && renderSuggestions(c)}
+                    {!suggest[c.id] && (
+                      <div onClick={() => suggestRandom(c, sel.length ? sel : groups, "card")} style={{fontSize:10.5,color:"var(--accent)",cursor:"pointer",padding:"2px 0",userSelect:"none"}}>
+                        🎲 Random {sel.length ? focusName(sel, library) : ""} exercise (not done in 2+ weeks)
+                      </div>
+                    )}
+                    <ExercisePicker compact library={library} placeholder="+ Add another exercise…" exclude={[...sections.flatMap(s => s.items), ...extras]} onPick={(name) => addPlanned([c.id], name)} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ─── Trainer Progress ─────────────────────────────────────────────────────────
 const ALL_EXERCISES_DEFAULT = {
   "Chest": [
@@ -3728,15 +4244,13 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
   const [historyData, setHistoryData] = useState({}); // keyed by clientId+exercise
   const [latestHistory, setLatestHistory] = useState({}); // keyed by clientId, value = {exercise: latestRow}
   const [expandedHistory, setExpandedHistory] = useState({}); // keyed by clientId:exercise
-  const [checkedExercises, setCheckedExercises] = useState({});
-
   const currentWeekPlan = (weekPlans && weekPlans[currentWeekIdx]) || [];
-  const [queuedExercisesMap, setQueuedExercisesMap] = useState({}); // keyed by clientId
-  const [doneTodayMap, setDoneTodayMap] = useState({}); // keyed by clientId
-  const [draggedExercise, setDraggedExercise] = useState(null);
-  const todayKey = (() => { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}-${String(n.getDate()).padStart(2,"0")}`; })();
-  const checkKey = (exercise) => `${activeClientId}:${exercise}:${todayKey}`;
-  const isChecked = (exercise) => !!checkedExercises[checkKey(exercise)];
+  // Today's plan per client: their progress_history rows dated today, in order
+  const [todayRows, setTodayRows] = useState({});
+  const loadToday = async (id) => {
+    const rows = await sbFetch(`progress_history?select=*&clientId=eq.${encodeURIComponent(id)}&date=eq.${todayISO()}&order=id.asc`);
+    if (rows) setTodayRows(prev => ({ ...prev, [id]: rows }));
+  };
   const selectedClient = openClients.find(c => c.id === activeClientId) || null;
 
   // Detect clients in current session — runs every minute via timer
@@ -3770,15 +4284,38 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
     return () => clearInterval(interval);
   }, [sessions, clients]);
 
+  // When a session starts, open a tab for everyone in it (once per session, so closed tabs stay closed)
+  const autoOpenedFor = useRef(null);
+  const currentSessionKey = currentSessionClients.map(c => c.id).join(",");
+  useEffect(() => {
+    if (!currentSessionKey || autoOpenedFor.current === currentSessionKey) return;
+    autoOpenedFor.current = currentSessionKey;
+    setOpenClients(prev => [...prev, ...currentSessionClients.filter(c => !prev.some(p => p.id === c.id))]);
+    setActiveClientId(prev => prev || currentSessionClients[0]?.id || null);
+  }, [currentSessionKey]);
+
   const clientKey = activeClientId;
-  const queuedExercises = queuedExercisesMap[clientKey] || [];
-  const doneToday = doneTodayMap[clientKey] || [];
-  const setQueuedExercises = (fn) => setQueuedExercisesMap(prev => ({
-    ...prev, [clientKey]: typeof fn === "function" ? fn(prev[clientKey] || []) : fn
-  }));
-  const setDoneToday = (fn) => setDoneTodayMap(prev => ({
-    ...prev, [clientKey]: typeof fn === "function" ? fn(prev[clientKey] || []) : fn
-  }));
+  const todayPlan = (todayRows[clientKey] || []);
+  const todayFocus = (todayPlan.find(r => (r.exercise || "").startsWith(FOCUS_PREFIX))?.exercise || "").slice(FOCUS_PREFIX.length);
+  // Today's entries: done (exercise name) and planned ("__plan__:" rows), shown by exercise name
+  const todayExercises = todayPlan.filter(r => !isMetaEntry(r.exercise) || isPlanRow(r))
+    .map(r => isPlanRow(r) ? { ...r, name: r.exercise.slice(PLAN_PREFIX.length), planned: true } : { ...r, name: r.exercise, planned: false });
+  const todayEntry = (exercise) => todayExercises.find(r => r.name === exercise) || null;
+
+  // Add an exercise to today's plan, or take it off (asks first if numbers were already logged)
+  const togglePlanned = async (exercise) => {
+    const row = todayEntry(exercise);
+    if (!row) {
+      const r = await planWorkoutToday(clientKey, [exercise], null);
+      if (r) loadToday(clientKey);
+      return;
+    }
+    if (!row.planned && hasNumbers(row) && !window.confirm(`Remove today's logged ${exercise} (${fmtNumbers(row)}) for this client?`)) return;
+    if ((await sbFetch(`progress_history?id=eq.${row.id}`, "DELETE")) !== null) {
+      setTodayRows(prev => ({ ...prev, [clientKey]: (prev[clientKey] || []).filter(r => r.id !== row.id) }));
+      setLatestHistory(prev => { const u = { ...(prev[clientKey] || {}) }; if (u[exercise]?.id === row.id || u[exercise]?.date === todayISO()) delete u[exercise]; return { ...prev, [clientKey]: u }; });
+    }
+  };
 
   // Reload when Blu logs or queues something for the client on screen
   const [reloadTick, setReloadTick] = useState(0);
@@ -3811,48 +4348,22 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
       });
       setCustomExercises(prev => ({ ...prev, [clientKey]: built }));
     });
-    // Load queue and done today from DB
-    sbFetch(`progress?select=exercise,notes&clientId=eq.${clientKey}&exercise=in.(__queue__,__done__)`).then(rows => {
-      if (!rows || !Array.isArray(rows)) return;
-      rows.forEach(row => {
-        try {
-          const data = JSON.parse(row.notes || "[]");
-          if (row.exercise === "__queue__") setQueuedExercisesMap(prev => ({...prev, [clientKey]: data}));
-          if (row.exercise === "__done__") setDoneTodayMap(prev => ({...prev, [clientKey]: data}));
-        } catch(e) {}
-      });
-    });
+    // Load today's plan
+    loadToday(clientKey);
     // Load latest history entry per exercise for inline display
     sbFetch(`progress_history?select=exercise,date,sets,reps,weight&clientId=eq.${clientKey}&order=id.desc`).then(rows => {
       if (!rows || !Array.isArray(rows)) return;
       const latest = {};
       rows.forEach(row => {
-        if (!latest[row.exercise]) latest[row.exercise] = row; // first = most recent
+        if (!latest[row.exercise] && hasNumbers(row)) latest[row.exercise] = row; // most recent entry with numbers
       });
       setLatestHistory(prev => ({ ...prev, [clientKey]: latest }));
       // Drop any expanded history for this client so it's re-read fresh
       setHistoryData(prev => { const n = { ...prev }; Object.keys(n).forEach(k => { if (k.startsWith(clientKey + ":")) delete n[k]; }); return n; });
     });
-    // Load today's checked exercises from history
-    sbFetch(`progress_history?select=exercise&clientId=eq.${clientKey}&date=eq.${todayISO()}`).then(rows => {
-      if (!rows || !Array.isArray(rows)) return;
-      const newChecked = {};
-      rows.forEach(row => {
-        const key = `${clientKey}:${row.exercise}:${todayKey}`;
-        newChecked[key] = true;
-      });
-      if (Object.keys(newChecked).length > 0) {
-        setCheckedExercises(prev => ({ ...prev, ...newChecked }));
-      }
-    });
   }, [clientKey, reloadTick]);
 
-  const saveQueue = async (clientId, queue, done) => {
-    await sbFetch(`progress?on_conflict=clientId,exercise`, "POST", [
-      { clientId, exercise: "__queue__", sets:"", reps:"", weight:"", notes: JSON.stringify(queue) },
-      { clientId, exercise: "__done__", sets:"", reps:"", weight:"", notes: JSON.stringify(done) }
-    ], { Prefer: "resolution=merge-duplicates,return=minimal" });
-  };
+
 
   const allExercisesForGroup = (group) => {
     const base = (library || ALL_EXERCISES_DEFAULT)[group] || [];
@@ -3883,6 +4394,8 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
       setHistoryData(prev => prev[histKey] ? { ...prev, [histKey]: prev[histKey].map(r => r.id === row.id ? row : r) } : prev);
     }
     setLatestHistory(prev => ({ ...prev, [clientKey]: { ...(prev[clientKey]||{}), [exercise]: row } }));
+    await clearPlanned(clientKey, exercise, today);
+    loadToday(clientKey);
   };
 
   const saveExercise = async (exercise, field, value) => {
@@ -4138,105 +4651,47 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
           </div>
           <div className="section-body" style={{padding:0}}>
 
-            {/* Session Queue + Done Today */}
-            {(queuedExercises.length > 0 || doneToday.length > 0) && (
-              <div style={{borderBottom:"1px solid var(--border)"}}>
-
-                {/* Session Queue */}
-                <div
-                  style={{padding:"14px 20px",background:"#22c55e12",borderBottom:"1px solid #22c55e30"}}
-                  onDragOver={e=>{e.preventDefault();}}
-                  onDrop={e=>{
-                    e.preventDefault();
-                    if (draggedExercise && doneToday.includes(draggedExercise)) {
-                      const newDone = doneToday.filter(x=>x!==draggedExercise);
-                      const newQueue = [...queuedExercises, draggedExercise];
-                      setDoneToday(()=>newDone);
-                      setQueuedExercises(()=>newQueue);
-                      setDraggedExercise(null);
-                      saveQueue(clientKey, newQueue, newDone);
-                    }
-                  }}
-                >
-                  <div style={{fontSize:10,textTransform:"uppercase",letterSpacing:3,color:"var(--green)",marginBottom:10,fontWeight:700}}>
-                    Session Queue — {queuedExercises.length} exercise{queuedExercises.length!==1?"s":""}
-                  </div>
-                  <div style={{display:"flex",flexWrap:"wrap",gap:8,minHeight:36}}>
-                    {[...queuedExercises].sort().map(ex => (
-                      <div
-                        key={ex}
-                        draggable
-                        onDragStart={()=>setDraggedExercise(ex)}
-                        onDragEnd={()=>setDraggedExercise(null)}
-                        style={{
-                          display:"flex",alignItems:"center",gap:8,
-                          padding:"7px 14px",borderRadius:20,
-                          background:"var(--green)",color:"var(--black)",
-                          fontSize:14,fontWeight:700,cursor:"grab",
-                          opacity:draggedExercise===ex?0.5:1
-                        }}
-                      >
-                        {ex}
-                        <span
-                          onClick={()=>{const q=queuedExercises.filter(e=>e!==ex);setQueuedExercises(()=>q);saveQueue(clientKey,q,doneToday);}}
-                          style={{cursor:"pointer",fontSize:11,opacity:0.7,fontWeight:900}}
-                        >✕</span>
-                      </div>
-                    ))}
-                    {queuedExercises.length === 0 && (
-                      <div style={{fontSize:12,color:"var(--muted)",fontStyle:"italic",lineHeight:"36px"}}>Drag exercises here to requeue</div>
-                    )}
-                  </div>
+            {/* Today's plan — saved by date; done when numbers are logged or the session is over */}
+            {selectedClient && (
+              <div style={{padding:"14px 20px",borderBottom:"1px solid var(--border)",background:"#3ec9c908"}}>
+                <div style={{display:"flex",alignItems:"baseline",gap:10,marginBottom:10,flexWrap:"wrap"}}>
+                  <span style={{fontSize:10,textTransform:"uppercase",letterSpacing:3,color:"var(--accent)",fontWeight:700}}>
+                    Today's plan — {todayExercises.length} exercise{todayExercises.length!==1?"s":""}
+                  </span>
+                  {todayFocus && <span className="bebas" style={{fontSize:18,color:"var(--text)",letterSpacing:1}}>{todayFocus}</span>}
+                  {todayExercises.length > 0 && (
+                    <span style={{fontSize:11,color:"var(--muted)"}}>
+                      {todayExercises.filter(r => !r.planned).length} done
+                    </span>
+                  )}
                 </div>
-
-                {/* Done Today */}
-                <div
-                  style={{padding:"14px 20px",background:"#3ec9c908"}}
-                  onDragOver={e=>{e.preventDefault();}}
-                  onDrop={e=>{
-                    e.preventDefault();
-                    if (draggedExercise && queuedExercises.includes(draggedExercise)) {
-                      const newQueue = queuedExercises.filter(x=>x!==draggedExercise);
-                      const newDone = [...doneToday, draggedExercise];
-                      setQueuedExercises(()=>newQueue);
-                      setDoneToday(()=>newDone);
-                      setDraggedExercise(null);
-                      saveQueue(clientKey, newQueue, newDone);
-                    }
-                  }}
-                >
-                  <div style={{fontSize:10,textTransform:"uppercase",letterSpacing:3,color:"var(--accent)",marginBottom:10,fontWeight:700}}>
-                    Done Today — {doneToday.length} exercise{doneToday.length!==1?"s":""}
+                {todayExercises.length === 0 ? (
+                  <div style={{fontSize:12,color:"var(--muted)",fontStyle:"italic"}}>
+                    Nothing planned yet — tick ☐ next to an exercise below, or tell Blu ("{shortName(selectedClient, clients)} is doing upper body: bench press, then rows").
                   </div>
-                  <div style={{display:"flex",flexWrap:"wrap",gap:8,minHeight:36}}>
-                    {[...doneToday].sort().map(ex => (
-                      <div
-                        key={ex}
-                        draggable
-                        onDragStart={()=>setDraggedExercise(ex)}
-                        onDragEnd={()=>setDraggedExercise(null)}
-                        style={{
-                          display:"flex",alignItems:"center",gap:8,
-                          padding:"7px 14px",borderRadius:20,
-                          background:"var(--accent)",color:"var(--black)",
-                          fontSize:14,fontWeight:700,cursor:"grab",
-                          opacity:draggedExercise===ex?0.5:1,
-                          textDecoration:"line-through"
-                        }}
-                      >
-                        {ex}
-                        <span
-                          onClick={()=>{const d=doneToday.filter(e=>e!==ex);setDoneToday(()=>d);saveQueue(clientKey,queuedExercises,d);}}
-                          style={{cursor:"pointer",fontSize:11,opacity:0.7,fontWeight:900,textDecoration:"none"}}
-                        >✕</span>
-                      </div>
-                    ))}
-                    {doneToday.length === 0 && (
-                      <div style={{fontSize:12,color:"var(--muted)",fontStyle:"italic",lineHeight:"36px"}}>Drag exercises here when done</div>
-                    )}
+                ) : (
+                  <div style={{display:"flex",flexDirection:"column",gap:6}}>
+                    {todayExercises.map((r, i) => {
+                      const done = !r.planned;
+                      return (
+                        <div key={r.id} style={{display:"flex",alignItems:"center",gap:10,padding:"7px 12px",borderRadius:6,
+                          background: done ? "#22c55e15" : "var(--charcoal)", border:`1px solid ${done ? "var(--green)" : "var(--border)"}`}}>
+                          <div style={{width:22,height:22,borderRadius:"50%",flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700,
+                            background: done ? "var(--green)" : "var(--panel)", color: done ? "var(--black)" : "var(--muted)", border: done ? "none" : "1px solid var(--border)"}}>
+                            {done ? "✓" : i + 1}
+                          </div>
+                          <div style={{flex:1,minWidth:0}}>
+                            <div style={{fontSize:14,fontWeight:600,color:"var(--text)"}}>{r.name}</div>
+                            <div style={{fontSize:11,color: done ? "var(--green)" : "var(--muted)"}}>
+                              {hasNumbers(r) ? fmtNumbers(r) : done ? "Done" : "Planned"}
+                            </div>
+                          </div>
+                          <span onClick={()=>togglePlanned(r.name)} title="Remove from today" style={{cursor:"pointer",color:"var(--muted)",fontSize:12,padding:"2px 6px"}}>✕</span>
+                        </div>
+                      );
+                    })}
                   </div>
-                </div>
-
+                )}
               </div>
             )}
 
@@ -4294,7 +4749,9 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
                       );
                       const d = clientProgressData[exercise] || {};
                       const isWeekExercise = currentWeekPlan.includes(exercise);
-                      const checked = isChecked(exercise);
+                      const tEntry = todayEntry(exercise);
+                      const checked = !!tEntry && !tEntry.planned;
+                      const planned = !!tEntry && !checked;
                       return (
                         <tr key={exercise} style={{
                           background:checked?"#22c55e12":isWeekExercise?"#3ec9c918":hasData(exercise)?"#3ec9c908":"transparent",
@@ -4302,19 +4759,13 @@ function TrainerProgress({ clients, sessions, weekPlans, currentWeekIdx, library
                         }}>
                           <td style={{fontWeight:isWeekExercise||hasData(exercise)?600:400}}>
                             <div style={{display:"flex",alignItems:"center",gap:10}}>
-                              <div onClick={()=>{
-                                const newQ = queuedExercises.includes(exercise)
-                                  ? queuedExercises.filter(e=>e!==exercise)
-                                  : [...queuedExercises, exercise];
-                                setQueuedExercises(()=>newQ);
-                                saveQueue(clientKey, newQ, doneToday);
-                              }} style={{
+                              <div onClick={()=>togglePlanned(exercise)} title={tEntry ? "Remove from today's plan" : "Add to today's plan"} style={{
                                 width:16,height:16,borderRadius:3,flexShrink:0,cursor:"pointer",
-                                border:`2px solid ${queuedExercises.includes(exercise)?"var(--green)":doneToday.includes(exercise)?"var(--accent)":isWeekExercise?"var(--accent)":"var(--border)"}`,
-                                background:queuedExercises.includes(exercise)?"var(--green)":doneToday.includes(exercise)?"var(--accent)":"transparent",
+                                border:`2px solid ${checked?"var(--green)":planned?"var(--accent)":isWeekExercise?"var(--accent)":"var(--border)"}`,
+                                background:checked?"var(--green)":planned?"var(--accent)":"transparent",
                                 display:"flex",alignItems:"center",justifyContent:"center",
                                 fontSize:10,color:"var(--black)",fontWeight:900,transition:"all 0.15s"
-                              }}>{queuedExercises.includes(exercise)?"★":doneToday.includes(exercise)?"✓":""}</div>
+                              }}>{checked?"✓":planned?"★":""}</div>
 
                               <span style={{
                                 color:checked?"var(--green)":isWeekExercise?"var(--accent)":hasData(exercise)?"var(--text)":"var(--muted)",
@@ -5102,30 +5553,98 @@ function TrainerAnalytics({ clients, sessions }) {
   );
 }
 
+// ─── Daily workout plans ──────────────────────────────────────────────────────
+// A client's day is stored as rows in progress_history with that date:
+//  • a done exercise    = a row with the exercise's name (sets/reps/weight optional)
+//  • a planned exercise = a row named "__plan__:Flat Bench Press" (not done yet; hidden from history)
+//  • the day's focus    = a row named "__focus__:Back + Shoulders" (hidden from exercise lists)
+const FOCUS_PREFIX = "__focus__:";
+const PLAN_PREFIX = "__plan__:";
+const isMetaEntry = (ex) => typeof ex === "string" && ex.startsWith("__");
+const isPlanRow = (r) => (r?.exercise || "").startsWith(PLAN_PREFIX);
+const timeToMinutes = (t) => {
+  const [hm, ap] = (t || "").split(" ");
+  let [h, m] = (hm || "0:0").split(":").map(Number);
+  if (ap === "PM" && h !== 12) h += 12;
+  if (ap === "AM" && h === 12) h = 0;
+  return h * 60 + (m || 0);
+};
+const hasNumbers = (r) => !!(r && (r.sets || r.reps || r.weight));
+const isDoneEntry = (row) => !!row && !isMetaEntry(row.exercise); // ticked = done
+const fmtNumbers = (r) => [r.sets && `${r.sets} sets`, r.reps && `${r.reps} reps`, r.weight && `${r.weight} lbs`].filter(Boolean).join(" · ");
+
+// "3 days ago", "5 weeks ago", "4 months ago" — counted from a given day
+function agoLabel(dateStr, fromDateStr = todayISO()) {
+  const days = Math.round((new Date(fromDateStr + "T12:00:00") - new Date(dateStr + "T12:00:00")) / 86400000);
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  if (days < 14) return `${days} days ago`;
+  if (days < 63) return `${Math.round(days / 7)} weeks ago`;
+  return `${Math.round(days / 30)} months ago`;
+}
+
+// Short form for tight spaces: "5d", "3w", "4mo"
+function agoShort(dateStr, fromDateStr = todayISO()) {
+  const days = Math.round((new Date(fromDateStr + "T12:00:00") - new Date(dateStr + "T12:00:00")) / 86400000);
+  if (days <= 0) return "today";
+  if (days < 14) return `${days}d`;
+  if (days < 63) return `${Math.round(days / 7)}w`;
+  return `${Math.round(days / 30)}mo`;
+}
+
+// Focus = muscle groups. Shortcuts cover several groups at once.
+const FOCUS_PRESETS = {
+  "Upper body": ["Chest", "Back", "Shoulders", "Biceps", "Triceps"],
+  "Lower body": ["Legs"],
+  "Arms": ["Biceps", "Triceps"],
+};
+// Turns a saved focus ("Back + Shoulders", "Upper body", "Full body") back into muscle groups
+function focusGroups(focus, library) {
+  const groups = Object.keys(library || {});
+  const f = (focus || "").trim();
+  if (!f) return [];
+  if (f.toLowerCase() === "full body") return groups;
+  const preset = Object.keys(FOCUS_PRESETS).find(p => p.toLowerCase() === f.toLowerCase());
+  if (preset) return FOCUS_PRESETS[preset].filter(g => groups.includes(g));
+  return f.split(/\s*(?:\+|,|&|\band\b)\s*/i).map(part => groups.find(g => g.toLowerCase() === part.trim().toLowerCase())).filter(Boolean);
+}
+// And muscle groups back into a focus name
+function focusName(selected, library) {
+  const groups = Object.keys(library || {});
+  if (selected.length && selected.length === groups.length) return "Full body";
+  const preset = Object.keys(FOCUS_PRESETS).find(p => { const g = FOCUS_PRESETS[p].filter(x => groups.includes(x)); return g.length === selected.length && g.every(x => selected.includes(x)); });
+  return preset || groups.filter(g => selected.includes(g)).join(" + ");
+}
+
+// Adds exercises (in order) to a client's plan for today, and sets the day's focus if given.
+// Returns { added, skipped } or null if the database couldn't be reached.
+async function planWorkoutToday(clientId, exercises, focus) {
+  const today = todayISO();
+  const existing = await sbFetch(`progress_history?select=id,exercise&clientId=eq.${encodeURIComponent(clientId)}&date=eq.${today}`);
+  if (existing === null) return null;
+  if (focus && focus.trim()) {
+    const old = existing.filter(r => (r.exercise || "").startsWith(FOCUS_PREFIX));
+    for (const r of old) if ((await sbFetch(`progress_history?id=eq.${r.id}`, "DELETE")) === null) return null;
+    if ((await sbFetch("progress_history", "POST", [{ clientId, exercise: FOCUS_PREFIX + focus.trim(), sets: "", reps: "", weight: "", date: today }], { Prefer: "return=minimal" })) === null) return null;
+  }
+  const have = new Set(existing.map(r => isPlanRow(r) ? r.exercise.slice(PLAN_PREFIX.length) : r.exercise));
+  const seen = new Set();
+  const toAdd = exercises.filter(e => e && !have.has(e) && !seen.has(e) && seen.add(e));
+  if (toAdd.length) {
+    const rows = toAdd.map(exercise => ({ clientId, exercise: PLAN_PREFIX + exercise, sets: "", reps: "", weight: "", date: today }));
+    if ((await sbFetch("progress_history", "POST", rows, { Prefer: "return=minimal" })) === null) return null;
+  }
+  return { added: toAdd, skipped: exercises.filter(e => have.has(e)) };
+}
+// Once an exercise is done, its "planned" row for that day is no longer needed
+const clearPlanned = (clientId, exercise, date = todayISO()) =>
+  sbFetch(`progress_history?clientId=eq.${encodeURIComponent(clientId)}&exercise=eq.${encodeURIComponent(PLAN_PREFIX + exercise)}&date=eq.${date}`, "DELETE");
+
 // ─── Progress helpers used by Blu ─────────────────────────────────────────────
 // Lets the Progress page refresh when Blu logs or queues something
 const progressListeners = new Set();
 const onProgressChanged = (fn) => { progressListeners.add(fn); return () => progressListeners.delete(fn); };
 const emitProgressChanged = (clientId) => progressListeners.forEach(fn => { try { fn(clientId); } catch {} });
-
-// A client's "Session Queue" and "Done Today" lists (stored as two special rows in the progress table)
-async function readQueue(clientId) {
-  const rows = await sbFetch(`progress?select=exercise,notes&clientId=eq.${encodeURIComponent(clientId)}&exercise=in.(__queue__,__done__)`);
-  if (rows === null) return null;
-  const out = { queue: [], done: [] };
-  rows.forEach(r => {
-    try {
-      const v = JSON.parse(r.notes || "[]");
-      if (r.exercise === "__queue__") out.queue = Array.isArray(v) ? v : [];
-      if (r.exercise === "__done__") out.done = Array.isArray(v) ? v : [];
-    } catch {}
-  });
-  return out;
-}
-const writeQueue = (clientId, queue, done) => sbFetch(`progress?on_conflict=clientId,exercise`, "POST", [
-  { clientId, exercise: "__queue__", sets: "", reps: "", weight: "", notes: JSON.stringify(queue) },
-  { clientId, exercise: "__done__", sets: "", reps: "", weight: "", notes: JSON.stringify(done) },
-], { Prefer: "resolution=merge-duplicates,return=minimal" });
 
 // Saves today's entry for one exercise in a client's history (one entry per exercise per day).
 // Numbers that weren't given are left as they were.
@@ -5136,10 +5655,10 @@ async function logExerciseToday(clientId, exercise, vals) {
   const existing = await sbFetch(`progress_history?select=id&clientId=eq.${encodeURIComponent(clientId)}&exercise=eq.${encodeURIComponent(exercise)}&date=eq.${today}&limit=1`);
   if (existing === null) return false;
   if (existing.length) {
-    if (Object.keys(given).length === 0) return true;
-    return (await sbFetch(`progress_history?id=eq.${existing[0].id}`, "PATCH", given)) !== null;
-  }
-  return (await sbFetch("progress_history", "POST", [{ clientId, exercise, sets: "", reps: "", weight: "", ...given, date: today }], { Prefer: "return=minimal" })) !== null;
+    if (Object.keys(given).length && (await sbFetch(`progress_history?id=eq.${existing[0].id}`, "PATCH", given)) === null) return false;
+  } else if ((await sbFetch("progress_history", "POST", [{ clientId, exercise, sets: "", reps: "", weight: "", ...given, date: today }], { Prefer: "return=minimal" })) === null) return false;
+  await clearPlanned(clientId, exercise, today);
+  return true;
 }
 
 // Matches a spoken exercise name to the library ("bench press" → "Flat Bench Press")
@@ -5293,58 +5812,68 @@ function AIAgent({ clients, sessions, setSessions, library, onReminder, recurrin
       case "update_progress": // older name — same as logging one exercise
         return executeAction("log_exercises", { entries: [params || {}] });
 
-      case "log_exercises":   // "Alex did bench press 3x10 at 100" → saved to his history
-      case "queue_exercises": { // "Alex is doing bench press" → added to his session queue
+      case "queue_exercises": // older name — same as planning
+        return executeAction("plan_workout", { plans: (params?.entries || []).map(e => ({ clientName: e.clientName, exercises: [e.exercise], muscleGroup: e.muscleGroup })) });
+
+      case "plan_workout":    // "Alex is doing upper body today: bench, then rows" → today's plan, in order
+      case "log_exercises": { // "Alex did squats 3x8 at 135" → saved for today (and counts as done)
         const isLog = action === "log_exercises";
-        const entries = Array.isArray(params?.entries) ? params.entries : [];
-        if (entries.length === 0) return "⚠️ I didn't catch which exercises to " + (isLog ? "log." : "add.");
+        // Normalise both formats into: [{ clientName, focus?, items: [{ exercise, sets, reps, weight, muscleGroup }] }]
+        const groups = isLog
+          ? (Array.isArray(params?.entries) ? params.entries : []).map(e => ({ clientName: e.clientName, items: [e] }))
+          : (Array.isArray(params?.plans) ? params.plans : []).map(p => ({ clientName: p.clientName, focus: p.focus,
+              items: (p.exercises || []).map(x => typeof x === "string" ? { exercise: x, muscleGroup: p.muscleGroup } : x) }));
+        if (groups.length === 0) return "⚠️ I didn't catch which exercises to " + (isLog ? "log." : "plan.");
         // Resolve every name first; if anything is unclear, ask instead of guessing
         const problems = [];
         const byClient = new Map();
-        for (const e of entries) {
-          const { client, matches } = resolveClient(e.clientName);
+        for (const g of groups) {
+          const { client, matches } = resolveClient(g.clientName);
           if (!client) {
             problems.push(matches.length > 1
-              ? `"${e.clientName}" could be ${matches.map(c => c.name).join(" or ")}`
-              : `I can't find a client called "${e.clientName}"`);
+              ? `"${g.clientName}" could be ${matches.map(c => c.name).join(" or ")}`
+              : `I can't find a client called "${g.clientName}"`);
             continue;
           }
-          const ex = resolveExercise(library, e.exercise);
-          if (!ex.name) { problems.push(`no exercise given for ${client.name}`); continue; }
-          if (!byClient.has(client.id)) byClient.set(client.id, { client, items: [] });
-          byClient.get(client.id).items.push({ ...e, exercise: ex.name, group: ex.group || e.muscleGroup || null, unknown: ex.unknown });
+          if (!byClient.has(client.id)) byClient.set(client.id, { client, focus: null, items: [] });
+          const entry = byClient.get(client.id);
+          if (g.focus) entry.focus = g.focus;
+          for (const it of g.items) {
+            const ex = resolveExercise(library, it.exercise);
+            if (!ex.name) continue;
+            entry.items.push({ ...it, exercise: ex.name, group: ex.group || it.muscleGroup || null, unknown: ex.unknown });
+          }
         }
         if (problems.length) return "⚠️ Nothing saved yet — " + problems.join("; ") + ". Which one did you mean?";
 
         const lines = [];
-        for (const { client, items } of byClient.values()) {
-          const q = await readQueue(client.id);
-          if (q === null) return "⚠️ Couldn't reach the database — nothing more was saved. Check your connection.";
-          let { queue, done } = q;
-          const saved = [];
+        for (const { client, focus, items } of byClient.values()) {
+          // Exercises not in the library are added to this client's own list so they show on the Progress page
           for (const it of items) {
-            // Exercises not in the library are added to this client's own list so they show on the Progress page
             if (it.unknown && it.group && (library || {})[it.group]) {
               await sbFetch("progress_exercises", "POST", [{ clientId: client.id, exercise: it.exercise, muscleGroup: it.group }], { Prefer: "resolution=merge-duplicates,return=minimal" });
             }
-            if (isLog) {
-              const ok = await logExerciseToday(client.id, it.exercise, it);
-              if (!ok) return `⚠️ Couldn't save ${it.exercise} for ${client.name} — check your connection.` + (lines.length ? "\nAlready saved:\n" + lines.join("\n") : "");
-              queue = queue.filter(x => x !== it.exercise);
-              if (!done.includes(it.exercise)) done = [...done, it.exercise];
-              const nums = [it.sets && `${it.sets} sets`, it.reps && `${it.reps} reps`, it.weight && `${it.weight} lbs`].filter(Boolean).join(", ");
-              saved.push(it.exercise + (nums ? ` (${nums})` : "") + (it.unknown ? " — new exercise" : ""));
-            } else {
-              if (!queue.includes(it.exercise) && !done.includes(it.exercise)) queue = [...queue, it.exercise];
-              saved.push(it.exercise + (it.unknown ? " — new exercise" : ""));
-            }
           }
-          if ((await writeQueue(client.id, queue, done)) === null) return `⚠️ Couldn't update ${client.name}'s session list — check your connection.`;
+          const done = [];
+          if (isLog) {
+            for (const it of items) {
+              if (!(await logExerciseToday(client.id, it.exercise, it))) {
+                return `⚠️ Couldn't save ${it.exercise} for ${client.name} — check your connection.` + (lines.length ? "\nAlready saved:\n" + lines.join("\n") : "");
+              }
+              const nums = fmtNumbers(it);
+              done.push(it.exercise + (nums ? ` (${nums})` : "") + (it.unknown ? " — new exercise" : ""));
+            }
+          } else {
+            const r = await planWorkoutToday(client.id, items.map(i => i.exercise), focus);
+            if (r === null) return `⚠️ Couldn't save ${client.name}'s plan — check your connection.` + (lines.length ? "\nAlready saved:\n" + lines.join("\n") : "");
+            items.forEach((it, i) => done.push(`${i + 1}. ${it.exercise}` + (it.unknown ? " — new exercise" : "") + (r.skipped.includes(it.exercise) ? " (already planned)" : "")));
+          }
           emitProgressChanged(client.id);
-          lines.push(`• ${client.name}: ${saved.join(", ")}`);
+          lines.push(`• ${client.name}${focus ? ` — ${focus}` : ""}: ${done.join(", ")}`);
         }
-        return (isLog ? "✓ Logged in history:\n" : "✓ Added to session queue:\n") + lines.join("\n");
+        return (isLog ? "✓ Logged for today:\n" : "✓ Today's plan saved:\n") + lines.join("\n");
       }
+
       case "generate_workout": {
         const { title, focus, exercises } = params;
         if (!exercises || exercises.length === 0) return "⚠️ No exercises in the workout.";
@@ -5464,8 +5993,8 @@ Available actions:
 When the trainer says "remind me every day at 9am to...", "set a weekly reminder on Monday to...", or "remind me every weekday at 6pm to...", use set_recurring_reminder.
 When they say "what reminders do I have" or "show my reminders", use list_reminders.
 When they say "delete reminder 2" or "remove the first reminder", use delete_reminder.
-- log_exercises — records exercises a client DID today in their history (see format below)
-- queue_exercises — adds exercises a client IS DOING / will do to their session queue (see format below)
+- plan_workout — sets a client's workout plan for today: an optional focus and exercises in order (see format below)
+- log_exercises — records exercises a client DID today, with any sets/reps/weight (see format below)
 - daily_recap — gives a formatted recap of a day's schedule. Format: <action>{"type":"daily_recap","params":{"date":"2026-03-10"}}</action>. When the trainer asks for a recap of today, tomorrow, or any specific day, use this action. Resolve relative dates like "today", "tomorrow", "Monday" to YYYY-MM-DD format using today's date (${todayStr}).
 
 - generate_workout — generates a structured workout plan
@@ -5478,20 +6007,20 @@ For generate_workout, use this format:
 
 When asked to generate a workout, ONLY use exercises that exist in the exercise library above. Pick appropriate exercises for the requested muscle groups or goal. Include sets, reps, and any coaching notes.
 
-LOGGING AND QUEUEING EXERCISES
+PLANNING AND LOGGING WORKOUTS
 Current session right now: ${(() => { const s = currentSession(); if (!s) return "none"; return s.time + " — " + s.clientIds.map(id => { const c = clients.find(x => x.id === id); return c ? c.name : null; }).filter(Boolean).join(", "); })()}
 When the trainer names a client by first name, assume they mean the person in the current session.
 
-- Past tense or results ("Alex did bench press", "Sarah 3x10 at 100 on rows", "log Mike's crunches") → log_exercises
-- Present/future ("Alex is doing bench press then reverse crunches", "next Sarah does rows", "queue lunges for Mike") → queue_exercises
-- One action can hold many entries — several exercises and several clients. Use one entry per client per exercise.
+- Plans ("Alex is doing upper body today: bench press then rows", "Sarah will do legs — squats, lunges", "add lunges for Mike") → plan_workout. Keep the exercises in the order said. "focus" is the day's theme if mentioned (e.g. "Upper body", "Legs").
+- Results ("Alex did squats 3x8 at 135", "Sarah 15 reps on crunches", "log Mike's rows at 80") → log_exercises
+- One action can cover several clients. Use one plan per client.
 - Map casual names to the exact library name ("bench" → "Flat Bench Press", "reverse crunches" → "Reverse Crunch/Leg Raises"). If nothing in the library fits, use the trainer's words and set muscleGroup.
 - sets / reps / weight only if said. Weight is in lbs.
 - If you're not sure who or which exercise was meant, ask instead of guessing.
 
 Formats:
-<action>{"type":"queue_exercises","params":{"entries":[{"clientName":"Alex","exercise":"Flat Bench Press"},{"clientName":"Alex","exercise":"Reverse Crunch/Leg Raises"}]}}</action>
-<action>{"type":"log_exercises","params":{"entries":[{"clientName":"Alex","exercise":"Flat Bench Press","sets":"3","reps":"10","weight":"100"},{"clientName":"Sarah","exercise":"Reverse Crunch/Leg Raises","reps":"15"}]}}</action>
+<action>{"type":"plan_workout","params":{"plans":[{"clientName":"Alex","focus":"Upper body","exercises":["Flat Bench Press","Single Handle Row"]},{"clientName":"Sarah","focus":"Legs","exercises":["Regular Squats","Bulgarian Lunges"]}]}}</action>
+<action>{"type":"log_exercises","params":{"entries":[{"clientName":"Alex","exercise":"Regular Squats","sets":"3","reps":"8","weight":"135"},{"clientName":"Sarah","exercise":"Reverse Crunch/Leg Raises","reps":"15"}]}}</action>
 
 You may include several <action> blocks in one reply when the trainer asks for different things at once.
 
@@ -7383,20 +7912,50 @@ function ClientAvailability({ client }) {
 
 // ─── Client Progress ──────────────────────────────────────────────────────────
 function ClientProgress({ client, mySessions }) {
-  const [history, setHistory] = useState([]);
+  const [allRows, setAllRows] = useState([]);   // every history row, including plans and the day's focus
   const [loading, setLoading] = useState(true);
+  const [, setNow] = useState(0);               // re-render each minute so "done" updates when the session ends
+
+  // Older entries were saved as "12/18/2026"; newer ones as "2026-12-18"
+  const toISO = (d) => {
+    if (!d) return "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
+    const t = new Date(d);
+    return isNaN(t) ? d : dateKeyOf(t);
+  };
 
   useEffect(() => {
     if (!client?.id) { setLoading(false); return; }
-    const toTime = (d) => { if (!d) return 0; const t = new Date(d.includes("/") ? d : d + "T12:00:00").getTime(); return isNaN(t) ? 0 : t; };
-    sbFetch(`progress_history?select=*&clientId=eq.${client.id}&order=id.asc`)
-      .then(rows => {
-        const list = Array.isArray(rows) ? rows.filter(r => r.exercise && !r.exercise.startsWith("__")) : [];
-        list.sort((a, b) => toTime(a.date) - toTime(b.date));
-        setHistory(list); setLoading(false);
-      })
-      .catch(() => { setHistory([]); setLoading(false); });
+    const load = () => sbFetch(`progress_history?select=*&clientId=eq.${client.id}&order=id.asc`).then(rows => {
+      if (Array.isArray(rows)) setAllRows(rows.map(r => ({ ...r, date: toISO(r.date) })));
+      setLoading(false);
+    });
+    load();
+    // Pick up what the trainer adds during the session
+    const t = setInterval(() => { setNow(n => n + 1); load(); }, 60000);
+    const onVisible = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVisible); };
   }, [client?.id]);
+
+  // Logged numbers, oldest first (for the charts)
+  const history = allRows.filter(r => r.exercise && !isMetaEntry(r.exercise) && hasNumbers(r))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id));
+
+  // Workouts grouped by day, newest first
+  const days = {};
+  allRows.forEach(r => {
+    if (!r.date || !r.exercise) return;
+    if (!days[r.date]) days[r.date] = { focus: "", items: [], planned: [] };
+    if (r.exercise.startsWith(FOCUS_PREFIX)) days[r.date].focus = r.exercise.slice(FOCUS_PREFIX.length);
+    else if (isPlanRow(r)) days[r.date].planned.push({ ...r, exercise: r.exercise.slice(PLAN_PREFIX.length), planned: true });
+    else if (!isMetaEntry(r.exercise)) days[r.date].items.push(r);
+  });
+  const todayKey = todayISO();
+  const todayDay = days[todayKey] || { focus: "", items: [], planned: [] };
+  const today = { ...todayDay, items: [...todayDay.items, ...todayDay.planned].sort((a, b) => a.id - b.id) };
+  const pastDays = Object.keys(days).filter(d => d < todayKey && days[d].items.length).sort().reverse();
+  const longDate = (d) => new Date(d + "T12:00:00").toLocaleDateString("en-CA", { weekday:"short", month:"short", day:"numeric", year: d.slice(0,4) === todayKey.slice(0,4) ? undefined : "numeric" });
 
   const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 
@@ -7457,6 +8016,62 @@ function ClientProgress({ client, mySessions }) {
       <div className="page-header">
         <div className="bebas page-title">MY PROGRESS</div>
         <div className="page-subtitle">Your fitness journey</div>
+      </div>
+
+      {/* Today's workout (view only) */}
+      <div className="section" style={{marginBottom:20}}>
+        <div className="section-header">
+          <span className="section-title">Today's Workout</span>
+          {today.focus && <span className="bebas" style={{fontSize:18,color:"var(--accent)",letterSpacing:1}}>{today.focus}</span>}
+        </div>
+        <div className="section-body">
+          {loading ? <div style={{color:"var(--muted)",fontSize:13}}>Loading...</div>
+          : today.items.length === 0 ? <div style={{color:"var(--muted)",fontSize:13}}>No workout planned for today yet. Your trainer will add it during your session.</div>
+          : <div style={{display:"flex",flexDirection:"column",gap:8}}>
+              {today.items.map((r, i) => {
+                const done = !r.planned;
+                return (
+                  <div key={r.id} style={{display:"flex",alignItems:"center",gap:12,padding:"10px 14px",borderRadius:8,
+                    background: done ? "#22c55e15" : "var(--charcoal)", border:`1px solid ${done ? "var(--green)" : "var(--border)"}`}}>
+                    <div style={{width:26,height:26,borderRadius:"50%",flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:700,
+                      background: done ? "var(--green)" : "var(--panel)", color: done ? "var(--black)" : "var(--muted)", border: done ? "none" : "1px solid var(--border)"}}>
+                      {done ? "✓" : i + 1}
+                    </div>
+                    <div style={{flex:1,minWidth:0}}>
+                      <div style={{fontSize:14,fontWeight:600,color:"var(--text)"}}>{r.exercise}</div>
+                      <div style={{fontSize:12,color: done ? "var(--green)" : "var(--muted)"}}>{hasNumbers(r) ? fmtNumbers(r) : done ? "Done" : "Up next"}</div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>}
+        </div>
+      </div>
+
+      {/* Day-by-day history */}
+      <div className="section" style={{marginBottom:20}}>
+        <div className="section-header">
+          <span className="section-title">Workout History</span>
+          <span style={{fontSize:12,color:"var(--muted)"}}>{pastDays.length} day{pastDays.length!==1?"s":""}</span>
+        </div>
+        <div className="section-body" style={{padding:0}}>
+          {pastDays.length === 0
+            ? <div style={{padding:"16px 20px",color:"var(--muted)",fontSize:13}}>Your past workouts will appear here, day by day.</div>
+            : pastDays.slice(0, 60).map(d => (
+                <div key={d} style={{padding:"12px 20px",borderBottom:"1px solid var(--border)"}}>
+                  <div style={{display:"flex",alignItems:"baseline",gap:10,marginBottom:6}}>
+                    <span style={{fontSize:13,fontWeight:700,color:"var(--text)"}}>{longDate(d)}</span>
+                    {days[d].focus && <span style={{fontSize:12,color:"var(--accent)",fontWeight:600}}>{days[d].focus}</span>}
+                  </div>
+                  {days[d].items.map(r => (
+                    <div key={r.id} style={{display:"flex",justifyContent:"space-between",gap:12,fontSize:12,padding:"2px 0"}}>
+                      <span style={{color:"var(--text)"}}>{r.exercise}</span>
+                      <span style={{color:"var(--muted)",whiteSpace:"nowrap"}}>{fmtNumbers(r) || "✓"}</span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+        </div>
       </div>
 
       <div className="section" style={{marginBottom:20}}>
